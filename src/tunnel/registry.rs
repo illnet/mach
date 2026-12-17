@@ -1,150 +1,6 @@
 use super::*;
 
 impl TunnelRegistry {
-    pub async fn register_control(
-        self: &Arc<Self>,
-        key_id: TokenKeyId,
-        timestamp: u64,
-        hmac: [u8; 32],
-        mut connection: LureConnection,
-    ) -> anyhow::Result<()> {
-        self.validate_hmac(
-            &key_id,
-            timestamp,
-            tun::Intent::Control,
-            None,
-            None,
-            0,
-            None,
-            &hmac,
-        )
-        .await?;
-        let mut ack = Vec::new();
-        tun::encode_server_msg(&tun::ServerMsg::ForwardAck(hmac), &mut ack);
-        connection.write_all(ack).await?;
-        let (tx, mut rx) = mpsc::channel::<tun::ControlMessage>(64);
-        if let Some(previous) = self.control_agents.write().await.insert(key_id, tx.clone()) {
-            let _ = previous.try_send(tun::ControlMessage::Close);
-        }
-        let registry = Arc::clone(self);
-        spawn_named("tunnel-edge-control", async move {
-            let mut buffer = Vec::new();
-            let mut read_buffer = vec![0; 4096];
-            loop {
-                tokio::select! {
-                    command = rx.recv() => {
-                        let Some(command) = command else { break };
-                        if matches!(command, tun::ControlMessage::Close) {
-                            break;
-                        }
-                        let Ok(mut line) = serde_json::to_vec(&command) else {
-                            continue;
-                        };
-                        line.push(b'\n');
-                        if connection.write_all(line).await.is_err() {
-                            break;
-                        }
-                    }
-                    result = connection.read_chunk(std::mem::take(&mut read_buffer)) => {
-                        let Ok((count, next)) = result else { break };
-                        read_buffer = next;
-                        if count == 0 { break }
-                        buffer.extend_from_slice(&read_buffer[..count]);
-                        if buffer.len() > 128 * 1024 { break }
-                        while let Some(end) = buffer.iter().position(|byte| *byte == b'\n') {
-                            let line: Vec<u8> = buffer.drain(..=end).collect();
-                            let Ok(message) = serde_json::from_slice::<tun::ControlMessage>(&line)
-                            else {
-                                continue;
-                            };
-                            registry.handle_control_message(message).await;
-                        }
-                    }
-                }
-                if read_buffer.is_empty() {
-                    read_buffer.resize(4096, 0);
-                }
-            }
-            let mut controls = registry.control_agents.write().await;
-            if controls
-                .get(&key_id)
-                .is_some_and(|active| active.same_channel(&tx))
-            {
-                controls.remove(&key_id);
-            }
-        })?;
-        Ok(())
-    }
-
-    pub(super) async fn handle_control_message(&self, message: tun::ControlMessage) {
-        match message {
-            tun::ControlMessage::StatusResult {
-                id,
-                ok,
-                json,
-                error,
-            } => {
-                let Some(session) = parse_session_token(&id) else {
-                    return;
-                };
-                if let Some(reply) = self.control_queries.write().await.remove(&session) {
-                    let answer = if ok {
-                        json.ok_or_else(|| anyhow::anyhow!("missing status JSON"))
-                    } else {
-                        Err(anyhow::anyhow!(
-                            "{}",
-                            error.as_deref().unwrap_or("backend status failed")
-                        ))
-                    };
-                    let _ = reply.send(answer);
-                }
-            }
-            tun::ControlMessage::BackendReady { id, ok, error } => {
-                let Some(session) = parse_session_token(&id) else {
-                    return;
-                };
-                if let Some(reply) = self.control_ready.write().await.remove(&session) {
-                    let answer = if ok {
-                        Ok(())
-                    } else {
-                        Err(anyhow::anyhow!(
-                            "{}",
-                            error.as_deref().unwrap_or("backend connection failed")
-                        ))
-                    };
-                    let _ = reply.send(answer);
-                }
-            }
-            tun::ControlMessage::Status { .. }
-            | tun::ControlMessage::Heartbeat
-            | tun::ControlMessage::Close => {}
-        }
-    }
-
-    pub async fn request_control_status(
-        &self,
-        key_id: TokenKeyId,
-        session: SessionToken,
-        request: tun::ControlMessage,
-    ) -> anyhow::Result<String> {
-        let sender = self
-            .control_agents
-            .read()
-            .await
-            .get(&key_id)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("no edge control connection"))?;
-        let (tx, rx) = oneshot::channel();
-        self.control_queries.write().await.insert(session, tx);
-        if sender.send(request).await.is_err() {
-            self.control_queries.write().await.remove(&session);
-            anyhow::bail!("edge control connection closed");
-        }
-        let result = timeout(Duration::from_secs(8), rx).await;
-        self.control_queries.write().await.remove(&session);
-        result.map_err(|_| anyhow::anyhow!("edge status timeout"))??
-    }
-
     pub async fn authorize_route_key(
         &self,
         key_id: TokenKeyId,
@@ -163,18 +19,6 @@ impl TunnelRegistry {
         }
     }
 
-    pub async fn prepare_control_ready(
-        &self,
-        session: SessionToken,
-    ) -> oneshot::Receiver<anyhow::Result<()>> {
-        let (tx, rx) = oneshot::channel();
-        self.control_ready.write().await.insert(session, tx);
-        rx
-    }
-
-    pub async fn clear_control_ready(&self, session: SessionToken) {
-        self.control_ready.write().await.remove(&session);
-    }
     /// Load tokens from configuration
     pub async fn load_tokens(&self, config: &crate::config::TunnelConfig) -> anyhow::Result<()> {
         let mut tokens = self.tokens.write().await;
@@ -330,8 +174,28 @@ impl TunnelRegistry {
         key_id: TokenKeyId,
         timestamp: u64,
         hmac: [u8; 32],
+        connection: LureConnection,
+        agent_version: u8,
+    ) -> anyhow::Result<()> {
+        self.register_listener_with_idle_timeout(
+            key_id,
+            timestamp,
+            hmac,
+            connection,
+            agent_version,
+            None,
+        )
+        .await
+    }
+
+    pub async fn register_listener_with_idle_timeout(
+        self: &Arc<Self>,
+        key_id: TokenKeyId,
+        timestamp: u64,
+        hmac: [u8; 32],
         mut connection: LureConnection,
         agent_version: u8,
+        idle_timeout: Option<Duration>,
     ) -> anyhow::Result<()> {
         let peer_addr = *connection.addr();
 
@@ -354,7 +218,7 @@ impl TunnelRegistry {
             .agent_gen
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        if agent_version >= tun::V5_VERSION {
+        if agent_version >= tun::VERSION {
             let _ = tx.try_send(TunnelCommand::Affirmation([0u8; 32]));
         }
 
@@ -370,15 +234,30 @@ impl TunnelRegistry {
             let mut keepalive_interval = tokio::time::interval(LISTENER_KEEPALIVE_INTERVAL);
             keepalive_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+            let idle_sleep = tokio::time::sleep(Duration::ZERO);
+            tokio::pin!(idle_sleep);
+            if let Some(dur) = idle_timeout {
+                idle_sleep.as_mut().reset(tokio::time::Instant::now() + dur);
+            }
+
             loop {
                 let maybe_cmd = tokio::select! {
                     cmd = rx.recv() => cmd,
-                    _ = keepalive_interval.tick(), if agent_version >= tun::V5_VERSION => {
+                    _ = keepalive_interval.tick(), if agent_version >= tun::VERSION => {
                         Some(TunnelCommand::Affirmation([0u8; 32]))
+                    }
+                    () = &mut idle_sleep, if idle_timeout.is_some() => {
+                        log::info!(
+                            "tunnel: closing idle listener for key_id={} after {:?}",
+                            key_id_prefix(&key_id.0),
+                            idle_timeout.unwrap_or_default()
+                        );
+                        let _ = connection.shutdown().await;
+                        break;
                     }
                 };
                 let Some(cmd) = maybe_cmd else {
-                    if agent_version >= tun::V5_VERSION {
+                    if agent_version >= tun::VERSION {
                         let mut buf = Vec::new();
                         tun::encode_server_msg(&tun::ServerMsg::ForwardAck([0u8; 32]), &mut buf);
                         let _ = connection.write_all(buf).await;
@@ -387,6 +266,10 @@ impl TunnelRegistry {
                     break;
                 };
 
+                let resets_idle = matches!(
+                    cmd,
+                    TunnelCommand::ForwardRequest { .. } | TunnelCommand::QueryRequest { .. }
+                );
                 let mut buf = Vec::new();
                 match cmd {
                     TunnelCommand::Affirmation(token) => {
@@ -441,6 +324,9 @@ impl TunnelRegistry {
                 }
                 if connection.write_all(buf).await.is_err() {
                     break;
+                }
+                if resets_idle && let Some(dur) = idle_timeout {
+                    idle_sleep.as_mut().reset(tokio::time::Instant::now() + dur);
                 }
             }
             let mut agents = registry.agents.write().await;
@@ -884,15 +770,6 @@ impl TunnelRegistry {
     pub(crate) async fn cleanup_expired_sessions(&self) {
         const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
 
-        self.control_queries
-            .write()
-            .await
-            .retain(|_, reply| !reply.is_closed());
-        self.control_ready
-            .write()
-            .await
-            .retain(|_, reply| !reply.is_closed());
-
         let now = Instant::now();
         let expired: Vec<_> = {
             let pending = self.pending.read().await;
@@ -917,12 +794,6 @@ impl TunnelRegistry {
         // are missing. Some deployments use separate beacon probes and still require the listen
         // socket to stay registered until actual disconnect/replacement happens.
     }
-}
-
-fn parse_session_token(id: &str) -> Option<SessionToken> {
-    let bytes = hex::decode(id).ok()?;
-    let session = <[u8; 32]>::try_from(bytes.as_slice()).ok()?;
-    Some(SessionToken(session))
 }
 
 fn parse_key_id(key_id_str: &str) -> anyhow::Result<[u8; 8]> {
@@ -1041,18 +912,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn parse_session_token_validates_hex_and_length() {
-        let expected = [0xAB; 32];
-        let valid = hex::encode(expected);
-        assert_eq!(parse_session_token(&valid), Some(SessionToken(expected)));
-        assert_eq!(parse_session_token(&valid.to_uppercase()), Some(SessionToken(expected)));
-        assert_eq!(parse_session_token(&valid[..62]), None);
-        assert_eq!(parse_session_token(&format!("{valid}00")), None);
-        assert_eq!(parse_session_token(&"zz".repeat(32)), None);
-        assert_eq!(parse_session_token(""), None);
-    }
-
     #[tokio::test]
     async fn authorize_route_key_checks_registration_and_auth_modes() {
         let registry = TunnelRegistry::default();
@@ -1101,81 +960,5 @@ mod tests {
         };
         assert!(registry.authorize_route_key(key_id, &allowed).await.is_ok());
         assert!(registry.authorize_route_key(key_id, &denied).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn handle_control_message_dispatches_status_result_and_backend_ready() {
-        let registry = TunnelRegistry::default();
-
-        // StatusResult ok with JSON
-        let s1 = SessionToken([0x01; 32]);
-        let (tx1, rx1) = oneshot::channel();
-        registry.control_queries.write().await.insert(s1, tx1);
-        registry
-            .handle_control_message(tun::ControlMessage::StatusResult {
-                id: hex::encode(s1.0),
-                ok: true,
-                json: Some("{\"version\":{\"name\":\"1.21\"}}".to_string()),
-                error: None,
-            })
-            .await;
-        assert_eq!(
-            rx1.await.unwrap().unwrap(),
-            "{\"version\":{\"name\":\"1.21\"}}"
-        );
-
-        // StatusResult ok without JSON -> error
-        let s2 = SessionToken([0x02; 32]);
-        let (tx2, rx2) = oneshot::channel();
-        registry.control_queries.write().await.insert(s2, tx2);
-        registry
-            .handle_control_message(tun::ControlMessage::StatusResult {
-                id: hex::encode(s2.0),
-                ok: true,
-                json: None,
-                error: None,
-            })
-            .await;
-        assert!(rx2.await.unwrap().is_err());
-
-        // StatusResult error
-        let s3 = SessionToken([0x03; 32]);
-        let (tx3, rx3) = oneshot::channel();
-        registry.control_queries.write().await.insert(s3, tx3);
-        registry
-            .handle_control_message(tun::ControlMessage::StatusResult {
-                id: hex::encode(s3.0),
-                ok: false,
-                json: None,
-                error: Some("connection refused".to_string()),
-            })
-            .await;
-        let err = rx3.await.unwrap().unwrap_err();
-        assert!(err.to_string().contains("connection refused"));
-
-        // BackendReady ok
-        let s4 = SessionToken([0x04; 32]);
-        let rx4 = registry.prepare_control_ready(s4).await;
-        registry
-            .handle_control_message(tun::ControlMessage::BackendReady {
-                id: hex::encode(s4.0),
-                ok: true,
-                error: None,
-            })
-            .await;
-        assert!(rx4.await.unwrap().is_ok());
-
-        // BackendReady error
-        let s5 = SessionToken([0x05; 32]);
-        let rx5 = registry.prepare_control_ready(s5).await;
-        registry
-            .handle_control_message(tun::ControlMessage::BackendReady {
-                id: hex::encode(s5.0),
-                ok: false,
-                error: Some("backend unreachable".to_string()),
-            })
-            .await;
-        let err = rx5.await.unwrap().unwrap_err();
-        assert!(err.to_string().contains("backend unreachable"));
     }
 }

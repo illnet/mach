@@ -1,15 +1,15 @@
 # TCP Tunnel (Beta)
 
-## Tunmaster offer relay
+## Tunmaster SSE wake-up dispatch
 
-Tunmaster is a separate HTTP service for tunnel offers. Luru remains the source of tunnel keys.
+Tunmaster is a separate HTTP/SSE service that acts as an alternative wake-up dispatch for tunnel offers. Luru remains the source of tunnel keys, and Mach continues to host the binary LTUN v5 protocol for ping status (`QueryRequestV5` / `Intent::Query`) and session callbacks (`Intent::Connect`).
 Configure the three processes with matching values:
 
 - Luru serves `GET /api/internal/tunmaster/config` on its Lure API port. Set `LURU_TUNMASTER_TOKEN` on Luru and Tunmaster. Set `LURU_TUNMASTER_CONFIG_URL` on Tunmaster to the full URL of that endpoint.
 - Start Tunmaster from `Luru/` with `bun run tunmaster`. Set `TUNMASTER_API_TOKEN` on Tunmaster and every Mach edge. Set `TUNMASTER_HOST` and `TUNMASTER_PORT` for its listener.
-- Set `tunnel.tunmaster_url` in each Mach edge's `settings.toml` to the Tunmaster HTTP base URL. Set `TUNMASTER_URL` on minitun to that same base URL. Each minitun `endpoints` entry identifies a Mach edge to keep a direct control connection to.
+- Set `tunnel.tunmaster_url` in each Mach edge's `settings.toml` to the Tunmaster HTTP base URL, and optionally `tunnel.idle_timeout_secs` (default `3600`, `0` to disable) for closing idle `Intent::Listen` connections. Set `TUNMASTER_URL` on minitun to that same base URL, with `endpoints` listing allowed Mach edge addresses.
 
-Tunmaster accepts authenticated `POST /v1/offers` requests from Mach and sends each offer to the matching minitun through `GET /v1/offers` as SSE. Minitun sends status replies and backend readiness directly to the accepting edge. Gameplay still uses a separate TCP callback. The edge's `advertised_addr` must be reachable from minitun. Luru can read agent presence from Tunmaster when `TUNMASTER_URL` and `TUNMASTER_API_TOKEN` are set on Luru.
+On a connection event, Mach fans out the wake-up to both the binary path (`Intent::Listen` or `master_url`) and Tunmaster `POST /v1/offers`; minitun deduplicates session IDs across both transports. When `TUNMASTER_URL` is configured, minitun auto-resumes its `GET /v1/offers` SSE subscription and opens a binary `Intent::Listen` connection to an accepting edge on demand (closing after `idle_timeout_secs` / 3600s of inactivity with no auto-reconnect). Direct-to-edge minitun agents without `TUNMASTER_URL` continue to work unchanged. The edge's `advertised_addr` must be reachable from minitun. Luru can read agent presence from Tunmaster when `TUNMASTER_URL` and `TUNMASTER_API_TOKEN` are set on Luru.
 
 This document describes the pure-TCP tunnel agent flow and the slave-to-master forwarded-request extension for distributed Mach deployments.
 

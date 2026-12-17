@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
@@ -18,7 +18,7 @@ use super::config::{
     MiniTunConfig, TunConfig, ensure_parent_dir, load_config, resolve_endpoint,
     resolve_endpoint_all,
 };
-use crate::{AgentHello, ControlMessage, Intent, ServerMsg};
+use crate::{AgentHello, Intent, ServerMsg};
 
 async fn read_server_msg(
     conn: &mut net::sock::LureConnection,
@@ -75,7 +75,7 @@ async fn send_health_beacon(ingress: SocketAddr, config: &TunConfig) -> anyhow::
     send_agent_hello(
         &mut beacon,
         AgentHello {
-            version: crate::V5_VERSION,
+            version: crate::VERSION,
             intent: Intent::Beacon,
             key_id: config.key_id,
             timestamp,
@@ -148,87 +148,43 @@ fn tune_socket(conn: &net::sock::LureConnection) {
 struct SharedState {
     config: Arc<tokio::sync::RwLock<MiniTunConfig>>,
     session_slots: Arc<tokio::sync::Semaphore>,
-    control_tx: tokio::sync::RwLock<
-        HashMap<([u8; 8], SocketAddr), tokio::sync::mpsc::Sender<ControlMessage>>,
-    >,
-}
-
-struct BackendReport {
-    key_id: [u8; 8],
-    edge: SocketAddr,
-    session: [u8; 32],
-    ok: bool,
-    error: Option<String>,
-}
-
-impl BackendReport {
-    fn ready(key_id: [u8; 8], edge: SocketAddr, session: [u8; 32]) -> Self {
-        Self {
-            key_id,
-            edge,
-            session,
-            ok: true,
-            error: None,
-        }
-    }
-
-    fn failed(
-        key_id: [u8; 8],
-        edge: SocketAddr,
-        session: [u8; 32],
-        error: impl Into<String>,
-    ) -> Self {
-        Self {
-            key_id,
-            edge,
-            session,
-            ok: false,
-            error: Some(error.into()),
-        }
-    }
+    seen_sessions: tokio::sync::Mutex<HashMap<[u8; 32], u64>>,
+    on_demand_edges: tokio::sync::RwLock<HashSet<([u8; 8], SocketAddr)>>,
 }
 
 impl SharedState {
-    async fn report_backend(&self, report: BackendReport) {
-        let sender = self
-            .control_tx
-            .read()
-            .await
-            .get(&(report.key_id, report.edge))
-            .cloned();
-        let Some(sender) = sender else {
-            warn!(
-                "cannot report backend_ready (no active control channel): \
-                 key_id={} edge={} session={:02x} ok={}",
-                hex::encode(report.key_id),
-                report.edge,
-                report.session[0],
-                report.ok
-            );
-            return;
-        };
-        let msg = ControlMessage::BackendReady {
-            id: hex::encode(report.session),
-            ok: report.ok,
-            error: report.error,
-        };
-        if tokio::time::timeout(Duration::from_secs(1), sender.send(msg))
-            .await
-            .is_err()
-        {
-            warn!(
-                "failed to enqueue backend_ready on control channel: \
-                 key_id={} edge={} session={:02x}",
-                hex::encode(report.key_id),
-                report.edge,
-                report.session[0]
-            );
+    fn new(config: MiniTunConfig) -> Self {
+        Self {
+            config: Arc::new(tokio::sync::RwLock::new(config)),
+            session_slots: Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_TUNNEL_SESSIONS,
+            )),
+            seen_sessions: tokio::sync::Mutex::new(HashMap::new()),
+            on_demand_edges: tokio::sync::RwLock::new(HashSet::new()),
+        }
+    }
+
+    async fn claim_session(&self, session: [u8; 32], now_ms: u64) -> bool {
+        let mut seen = self.seen_sessions.lock().await;
+        let expires_at = now_ms.saturating_add(SESSION_DEDUP_TTL_MS);
+        match record_seen_offer(&mut seen, session, expires_at, now_ms) {
+            OfferDedupResult::Accepted => true,
+            OfferDedupResult::Duplicate => false,
+            OfferDedupResult::CapacityExceeded => {
+                warn!(
+                    "session dedup table full; dropping session {:02x}",
+                    session[0]
+                );
+                false
+            }
         }
     }
 }
 
 const MAX_CONCURRENT_TUNNEL_SESSIONS: usize = 1000;
 const MAX_SEEN_OFFERS: usize = 10_000;
+const SESSION_DEDUP_TTL_MS: u64 = 30_000;
+const DEFAULT_ON_DEMAND_IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
 const INITIAL_RECONNECT_BACKOFF: Duration = Duration::from_millis(250);
 const HEALTHY_CONNECTION_THRESHOLD: Duration = Duration::from_secs(2);
 const HEALTH_BEACON_INTERVAL: Duration = Duration::from_secs(15);
@@ -341,11 +297,44 @@ fn unix_millis() -> anyhow::Result<u64> {
     )?)
 }
 
+async fn ensure_on_demand_listener(
+    edge: SocketAddr,
+    config: TunConfig,
+    shared: Arc<SharedState>,
+) {
+    let key = (config.key_id, edge);
+    {
+        let mut edges = shared.on_demand_edges.write().await;
+        if !edges.insert(key) {
+            return;
+        }
+    }
+    info!(
+        "starting on-demand tunnel listener: key_id={} edge={edge}",
+        config.label
+    );
+    spawn_backend_task(async move {
+        if let Err(err) = listen_once(
+            edge,
+            &config,
+            &shared,
+            Some(DEFAULT_ON_DEMAND_IDLE_TIMEOUT),
+        )
+        .await
+        {
+            warn!(
+                "on-demand tunnel listener closed: key_id={} edge={edge} err={err}",
+                config.label
+            );
+        }
+        shared.on_demand_edges.write().await.remove(&key);
+    });
+}
+
 async fn consume_offer(
     offer: TunmasterOffer,
     config: &TunConfig,
     shared: &Arc<SharedState>,
-    seen: &mut HashMap<[u8; 32], u64>,
 ) -> anyhow::Result<()> {
     let now = unix_millis()?;
     if offer.key_id != config.label || offer.expires_at <= now {
@@ -365,13 +354,14 @@ async fn consume_offer(
     let session: [u8; 32] = bytes
         .try_into()
         .map_err(|_| anyhow::anyhow!("invalid offer id"))?;
-    match record_seen_offer(seen, session, offer.expires_at, now) {
-        OfferDedupResult::Accepted => {}
-        OfferDedupResult::Duplicate => return Ok(()),
-        OfferDedupResult::CapacityExceeded => {
-            anyhow::bail!("too many outstanding Tunmaster offer IDs");
-        }
+    if !shared.claim_session(session, now).await {
+        debug!(
+            "dropping duplicate tunmaster offer: session={:02x}",
+            session[0]
+        );
+        return Ok(());
     }
+    ensure_on_demand_listener(offer.edge, config.clone(), Arc::clone(shared)).await;
     let config = config.clone();
     let shared = Arc::clone(shared);
     spawn_backend_task(async move {
@@ -395,7 +385,6 @@ async fn listen_tunmaster_once(
     url: &str,
     config: &TunConfig,
     shared: &Arc<SharedState>,
-    seen: &mut HashMap<[u8; 32], u64>,
     connected: &mut bool,
 ) -> anyhow::Result<()> {
     let client = reqwest::Client::builder()
@@ -427,7 +416,7 @@ async fn listen_tunmaster_once(
                 Ok(Some(sse)) if sse.event.as_deref() == Some("offer") => {
                     match serde_json::from_str::<TunmasterOffer>(&sse.data) {
                         Ok(offer) => {
-                            if let Err(err) = consume_offer(offer, config, shared, seen).await {
+                            if let Err(err) = consume_offer(offer, config, shared).await {
                                 warn!("ignoring tunmaster offer for {}: {err}", config.label);
                             }
                         }
@@ -498,253 +487,7 @@ async fn fetch_mc_status(req: &StatusQueryRequest<'_>) -> anyhow::Result<String>
     }
 }
 
-async fn query_status(
-    shared: &SharedState,
-    req: &StatusQueryRequest<'_>,
-) -> anyhow::Result<String> {
-    {
-        let cfg = shared.config.read().await;
-        if cfg.strict {
-            let target_str = req.target.to_string();
-            if !cfg.map.values().any(|value| value == &target_str) {
-                anyhow::bail!("strict mode rejected status target");
-            }
-        }
-    }
-    fetch_mc_status(req).await
-}
-
-fn encode_control_message(msg: &ControlMessage) -> anyhow::Result<Vec<u8>> {
-    let mut bytes = serde_json::to_vec(msg)?;
-    bytes.push(b'\n');
-    Ok(bytes)
-}
-
-async fn control_once(
-    edge: SocketAddr,
-    config: &TunConfig,
-    shared: &Arc<SharedState>,
-    connected: &mut bool,
-) -> anyhow::Result<()> {
-    let mut conn = crate::connect_agent(edge).await?;
-    tune_socket(&conn);
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs();
-    let hmac = crate::compute_agent_hmac(
-        &config.secret,
-        &config.key_id,
-        timestamp,
-        Intent::Control,
-        None,
-        None,
-        0,
-        None,
-    );
-    send_agent_hello(
-        &mut conn,
-        AgentHello {
-            version: crate::VERSION,
-            intent: Intent::Control,
-            key_id: config.key_id,
-            timestamp,
-            hmac,
-            session: None,
-            forward: None,
-            query: None,
-        },
-    )
-    .await?;
-    let mut hello_buf = Vec::new();
-    let mut read_buf = vec![0; 1024];
-    match tokio::time::timeout(
-        Duration::from_secs(5),
-        read_server_msg(&mut conn, &mut hello_buf, &mut read_buf),
-    )
-    .await??
-    {
-        ServerMsg::ForwardAck(token) if token == hmac => {}
-        _ => anyhow::bail!("unexpected edge control registration ack"),
-    }
-    *connected = true;
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<ControlMessage>(256);
-    shared
-        .control_tx
-        .write()
-        .await
-        .insert((config.key_id, edge), tx.clone());
-    let result: anyhow::Result<()> = async {
-        let mut pending = hello_buf;
-        let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
-        loop {
-            while let Some(index) = pending.iter().position(|byte| *byte == b'\n') {
-                let mut line: Vec<u8> = pending.drain(..=index).collect();
-                line.pop();
-                if line.last() == Some(&b'\r') {
-                    line.pop();
-                }
-                if line.is_empty() {
-                    continue;
-                }
-                let msg: ControlMessage = match serde_json::from_slice(&line) {
-                    Ok(msg) => msg,
-                    Err(err) => {
-                        warn!("ignoring invalid control message from {edge}: {err}");
-                        continue;
-                    }
-                };
-                match msg {
-                    ControlMessage::Status {
-                        id,
-                        host,
-                        target,
-                        port,
-                        protocol_version,
-                        client_addr,
-                        proxy_protocol,
-                    } => {
-                        let tx = tx.clone();
-                        let shared = Arc::clone(shared);
-                        spawn_backend_task(async move {
-                            let Ok(_permit) = shared.session_slots.clone().try_acquire_owned()
-                            else {
-                                let response = ControlMessage::StatusResult {
-                                    id,
-                                    ok: false,
-                                    json: None,
-                                    error: Some("agent session limit exceeded".to_owned()),
-                                };
-                                let _ =
-                                    tokio::time::timeout(Duration::from_secs(1), tx.send(response))
-                                        .await;
-                                return;
-                            };
-                            let req = StatusQueryRequest {
-                                target,
-                                protocol_version,
-                                host: &host,
-                                port,
-                                client_addr,
-                                proxy_protocol,
-                            };
-                            let result = tokio::time::timeout(
-                                Duration::from_secs(8),
-                                query_status(&shared, &req),
-                            )
-                            .await;
-                            let response = match result {
-                                Ok(Ok(json)) => ControlMessage::StatusResult {
-                                    id,
-                                    ok: true,
-                                    json: Some(json),
-                                    error: None,
-                                },
-                                Ok(Err(err)) => ControlMessage::StatusResult {
-                                    id,
-                                    ok: false,
-                                    json: None,
-                                    error: Some(err.to_string()),
-                                },
-                                Err(_) => ControlMessage::StatusResult {
-                                    id,
-                                    ok: false,
-                                    json: None,
-                                    error: Some("backend status timeout".to_owned()),
-                                },
-                            };
-                            let _ = tokio::time::timeout(Duration::from_secs(1), tx.send(response))
-                                .await;
-                        });
-                    }
-                    ControlMessage::Close => return Ok(()),
-                    ControlMessage::Heartbeat
-                    | ControlMessage::StatusResult { .. }
-                    | ControlMessage::BackendReady { .. } => {}
-                }
-            }
-            if pending.len() > 64 * 1024 {
-                anyhow::bail!("edge control frame exceeded 64 KiB");
-            }
-            let read = conn.read_chunk(vec![0; 4096]);
-            tokio::select! {
-                message = rx.recv() => {
-                    let Some(message) = message else {
-                        anyhow::bail!("control sender closed");
-                    };
-                    conn.write_all(encode_control_message(&message)?).await?;
-                }
-                incoming = read => {
-                    let (size, buffer) = incoming?;
-                    if size == 0 {
-                        anyhow::bail!("edge closed control connection");
-                    }
-                    pending.extend_from_slice(&buffer[..size]);
-                }
-                _ = heartbeat.tick() => {
-                    conn.write_all(encode_control_message(&ControlMessage::Heartbeat)?).await?;
-                }
-            }
-        }
-    }
-    .await;
-    {
-        let mut map = shared.control_tx.write().await;
-        if map
-            .get(&(config.key_id, edge))
-            .is_some_and(|active| active.same_channel(&tx))
-        {
-            map.remove(&(config.key_id, edge));
-        }
-    }
-    result
-}
-
 async fn run_tunmaster(url: String, config: TunConfig, shared: Arc<SharedState>) {
-    struct ControlTasks(Vec<tokio::task::JoinHandle<()>>);
-    impl Drop for ControlTasks {
-        fn drop(&mut self) {
-            for task in &self.0 {
-                task.abort();
-            }
-        }
-    }
-    let mut control_tasks = ControlTasks(Vec::new());
-    for endpoint in &config.endpoints {
-        let endpoint = endpoint.clone();
-        let config = config.clone();
-        let shared = Arc::clone(&shared);
-        control_tasks.0.push(spawn_backend_task(async move {
-            let mut delay = {
-                let max_delay = shared.config.read().await.reconnect.as_duration();
-                initial_reconnect_delay(max_delay)
-            };
-            loop {
-                let max_delay = shared.config.read().await.reconnect.as_duration();
-                delay = delay.min(max_delay);
-                let started = tokio::time::Instant::now();
-                let mut connected = false;
-                let reset_backoff = match resolve_endpoint(&endpoint).await {
-                    Ok(edge) => match control_once(edge, &config, &shared, &mut connected).await {
-                        Ok(()) => true,
-                        Err(err) => {
-                            warn!("edge control disconnected: edge={edge} err={err}");
-                            connected && started.elapsed() >= HEALTHY_CONNECTION_THRESHOLD
-                        }
-                    },
-                    Err(err) => {
-                        warn!("cannot resolve control edge {endpoint}: {err}");
-                        false
-                    }
-                };
-                if reset_backoff {
-                    delay = initial_reconnect_delay(max_delay);
-                }
-                tokio::time::sleep(delay).await;
-                delay = next_reconnect_delay(delay, max_delay);
-            }
-        }));
-    }
-    let mut seen = HashMap::new();
     let mut delay = {
         let max_delay = shared.config.read().await.reconnect.as_duration();
         initial_reconnect_delay(max_delay)
@@ -755,7 +498,7 @@ async fn run_tunmaster(url: String, config: TunConfig, shared: Arc<SharedState>)
         let started = tokio::time::Instant::now();
         let mut connected = false;
         let reset_backoff =
-            match listen_tunmaster_once(&url, &config, &shared, &mut seen, &mut connected).await {
+            match listen_tunmaster_once(&url, &config, &shared, &mut connected).await {
                 Ok(()) => true,
                 Err(err) => {
                     warn!(
@@ -831,19 +574,11 @@ async fn handle_session(
                 "dropping session offer: session={session_prefix} \
                  active_session_limit={MAX_CONCURRENT_TUNNEL_SESSIONS}"
             );
-            shared
-                .report_backend(BackendReport::failed(
-                    config.key_id,
-                    ingress,
-                    session,
-                    "agent session limit exceeded",
-                ))
-                .await;
             return Ok(());
         }
     };
     let connect_version = if target_override.is_some() {
-        crate::V5_VERSION
+        crate::VERSION
     } else {
         crate::V3_VERSION
     };
@@ -909,14 +644,6 @@ async fn handle_session(
                     "strict mode: rejected target {target} for key_id={} session={session_prefix}",
                     config.label
                 );
-                shared
-                    .report_backend(BackendReport::failed(
-                        config.key_id,
-                        ingress,
-                        session,
-                        "strict mode rejected target",
-                    ))
-                    .await;
                 return Ok(());
             }
         }
@@ -926,36 +653,12 @@ async fn handle_session(
         "tunnel target received: key_id={} session={session_prefix} target={target}",
         config.label
     );
-    let mut target_conn = match tokio::time::timeout(
+    let mut target_conn = tokio::time::timeout(
         Duration::from_secs(8),
         net::sock::LureConnection::connect(target),
     )
     .await
-    {
-        Ok(Ok(conn)) => conn,
-        Ok(Err(err)) => {
-            shared
-                .report_backend(BackendReport::failed(
-                    config.key_id,
-                    ingress,
-                    session,
-                    err.to_string(),
-                ))
-                .await;
-            return Err(err.into());
-        }
-        Err(_) => {
-            shared
-                .report_backend(BackendReport::failed(
-                    config.key_id,
-                    ingress,
-                    session,
-                    "backend connect timeout",
-                ))
-                .await;
-            anyhow::bail!("backend connect timeout");
-        }
-    };
+    .context("backend connect timeout")??;
     tune_socket(&target_conn);
     debug!(
         "backend connected: session={session_prefix} local={:?} peer={:?}",
@@ -964,32 +667,14 @@ async fn handle_session(
     );
     // v4 request includes client_addr only when Lure wants early PP authoring.
     if let Some(caddr) = client_addr {
-        let result: anyhow::Result<()> = async {
-            let pp = build_proxy_protocol_v2_header(caddr, target)
-                .context("failed to build PPv2 header")?;
-            target_conn
-                .write_all(pp)
-                .await
-                .context("failed to send PPv2 header to backend")?;
-            Ok(())
-        }
-        .await;
-        if let Err(err) = result {
-            shared
-                .report_backend(BackendReport::failed(
-                    config.key_id,
-                    ingress,
-                    session,
-                    err.to_string(),
-                ))
-                .await;
-            return Err(err);
-        }
+        let pp =
+            build_proxy_protocol_v2_header(caddr, target).context("failed to build PPv2 header")?;
+        target_conn
+            .write_all(pp)
+            .await
+            .context("failed to send PPv2 header to backend")?;
         debug!("PPv2 sent: session={session_prefix} client_addr={caddr}");
     }
-    shared
-        .report_backend(BackendReport::ready(config.key_id, ingress, session))
-        .await;
     if !buf.is_empty() {
         debug!(
             "forwarding buffered tunneled bytes: session={session_prefix} bytes={}",
@@ -1069,7 +754,7 @@ async fn handle_query_inner(
     send_agent_hello(
         &mut agent_conn,
         AgentHello {
-            version: crate::V5_VERSION,
+            version: crate::VERSION,
             intent: Intent::Query,
             key_id: config.key_id,
             timestamp,
@@ -1091,7 +776,8 @@ async fn handle_query_inner(
 async fn listen_once(
     ingress: SocketAddr,
     config: &TunConfig,
-    shared: Arc<SharedState>,
+    shared: &Arc<SharedState>,
+    idle_timeout: Option<Duration>,
 ) -> anyhow::Result<()> {
     let mut listener = crate::connect_agent(ingress).await?;
     tune_socket(&listener);
@@ -1118,7 +804,7 @@ async fn listen_once(
     send_agent_hello(
         &mut listener,
         AgentHello {
-            version: crate::V5_VERSION,
+            version: crate::VERSION,
             intent: Intent::Listen,
             key_id: config.key_id,
             timestamp,
@@ -1133,7 +819,7 @@ async fn listen_once(
     info!(
         "sent listen hello: key_id={} wire_version={}",
         config.label,
-        crate::V5_VERSION
+        crate::VERSION
     );
 
     let mut buf = Vec::new();
@@ -1145,6 +831,7 @@ async fn listen_once(
     beacon_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut beacon_failures: u8 = 0;
     let mut beacon_probe: Option<tokio::sync::oneshot::Receiver<anyhow::Result<()>>> = None;
+    let mut idle_deadline = idle_timeout.map(|dur| tokio::time::Instant::now() + dur);
     loop {
         let msg = tokio::select! {
             maybe_beacon_result = async {
@@ -1203,6 +890,18 @@ async fn listen_once(
                 beacon_probe = None;
                 continue;
             }
+            _ = async {
+                if let Some(deadline) = idle_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                }
+            }, if idle_deadline.is_some() => {
+                info!(
+                    "on-demand tunnel listener idle timeout reached, closing: \
+                     key_id={} endpoint={ingress}",
+                    config.label
+                );
+                return Ok(());
+            }
             msg = read_server_msg(&mut listener, &mut buf, &mut read_buf) => msg?,
             _ = beacon_interval.tick() => {
                 if beacon_probe.is_none() {
@@ -1211,7 +910,9 @@ async fn listen_once(
                 continue;
             }
         };
+        idle_deadline = idle_timeout.map(|dur| tokio::time::Instant::now() + dur);
         let (session, ingress, client_addr, target_override) = match msg {
+            ServerMsg::SessionOffer(session) => (session, ingress, None, None),
             ServerMsg::ForwardRequest(forward) => {
                 (forward.session, forward.request.from, None, None)
             }
@@ -1233,11 +934,15 @@ async fn listen_once(
             _ => continue,
         };
         let session_prefix = format!("{:02x}", session[0]);
+        if !shared.claim_session(session, unix_millis()?).await {
+            debug!("dropping duplicate session wake-up: session={session_prefix}");
+            continue;
+        }
         info!(
             "session forwarded: session={session_prefix} ingress={ingress} client={client_addr:?}",
         );
         let config = config.clone();
-        let shared = Arc::clone(&shared);
+        let shared = Arc::clone(shared);
         spawn_backend_task(async move {
             if let Err(e) = handle_session(
                 shared,
@@ -1297,7 +1002,7 @@ async fn run(config: TunConfig, shared: Arc<SharedState>) {
             }
         };
 
-        match listen_once(ingress, &config, Arc::clone(&shared)).await {
+        match listen_once(ingress, &config, &shared, None).await {
             Ok(()) => {
                 delay = initial_reconnect_delay(max_delay);
             }
@@ -1438,13 +1143,7 @@ pub(super) async fn run_orchestrator(
     write_pid_file(&pid_path)?;
     let _pid_guard = PidFileGuard(pid_path.clone());
 
-    let shared_config = Arc::new(tokio::sync::RwLock::new(initial_config.clone()));
-    let session_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TUNNEL_SESSIONS));
-    let shared = Arc::new(SharedState {
-        config: Arc::clone(&shared_config),
-        session_slots,
-        control_tx: tokio::sync::RwLock::new(HashMap::new()),
-    });
+    let shared = Arc::new(SharedState::new(initial_config.clone()));
 
     let mut task_map: HashMap<[u8; 8], tokio::task::JoinHandle<()>> = HashMap::new();
     let mut active_configs: HashMap<[u8; 8], TunConfig> = HashMap::new();
@@ -1502,13 +1201,14 @@ mod tests {
     use std::{
         collections::HashMap,
         net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+        sync::Arc,
         time::Duration,
     };
 
     use super::{
-        MAX_SEEN_OFFERS, OfferDedupResult, SseEvent, SseParser, TunmasterOffer,
-        initial_reconnect_delay, matches_any_resolved_addr, next_reconnect_delay,
-        record_seen_offer,
+        MAX_SEEN_OFFERS, MiniTunConfig, OfferDedupResult, SESSION_DEDUP_TTL_MS, SharedState,
+        SseEvent, SseParser, TunmasterOffer, initial_reconnect_delay, matches_any_resolved_addr,
+        next_reconnect_delay, record_seen_offer,
     };
 
     #[test]
@@ -1677,5 +1377,32 @@ mod tests {
         assert!(matches_any_resolved_addr(addr_v6, &resolved));
         assert!(!matches_any_resolved_addr(wrong_port, &resolved));
         assert!(!matches_any_resolved_addr(unknown, &resolved));
+    }
+
+    #[tokio::test]
+    async fn shared_state_claim_session_deduplicates_dual_dispatch() {
+        let shared = Arc::new(SharedState::new(MiniTunConfig::default()));
+        let session = [0x42u8; 32];
+        let now_ms = 10_000;
+
+        // First caller (e.g. Tunmaster SSE) claims the session; second (binary Intent::Listen)
+        // drops the duplicate within TTL.
+        assert!(shared.claim_session(session, now_ms).await);
+        assert!(!shared.claim_session(session, now_ms + 50).await);
+
+        // Concurrent dual-dispatch callers racing on a fresh session: exactly one wins.
+        let raced = [0x43u8; 32];
+        let (sse_won, binary_won) = tokio::join!(
+            shared.claim_session(raced, now_ms + 100),
+            shared.claim_session(raced, now_ms + 100),
+        );
+        assert_ne!(sse_won, binary_won);
+
+        // Once the dedup TTL elapses, the original session can be claimed again.
+        assert!(
+            shared
+                .claim_session(session, now_ms + SESSION_DEDUP_TTL_MS)
+                .await
+        );
     }
 }

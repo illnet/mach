@@ -29,8 +29,8 @@ use crate::{
         ClientFail, ClientIntent, IntentTag, ThreatControlService, ratelimit::RateLimiterController,
     },
     tunnel::{
-        MasterForwardTunnelRequest, SessionToken, TokenKeyId, TunnelAgentController,
-        TunnelAgentDispatch, TunnelAgentMode, TunnelRegistry,
+        BinaryTunnelDispatch, MasterForwardTunnelRequest, SessionToken, TokenKeyId,
+        TunnelAgentController, TunnelAgentDispatch, TunnelAgentMode, TunnelRegistry,
     },
     utils::{OwnedStatic, leak, logging::LureLogger, spawn_named},
 };
@@ -626,7 +626,7 @@ impl Lure {
                 raw,
             } => (handshake, buffered, raw),
             IngressHello::Tunnel { hello } => {
-                if hello.version < tun::V5_VERSION {
+                if hello.version < tun::VERSION {
                     LureLogger::tunnel_legacy_protocol(
                         &client_addr,
                         hello.version,
@@ -783,74 +783,6 @@ impl Lure {
                 .await?;
                 return Ok(());
             };
-
-            if configured_tunmaster_url(&config).is_some() {
-                if let Err(err) = self
-                    .tunnels
-                    .authorize_route_key(key_id, &route.auth_mode)
-                    .await
-                {
-                    LureLogger::backend_failure(
-                        Some(&client_addr),
-                        backend_addr,
-                        "tunnel auth",
-                        &err,
-                    );
-                    self.status_error(
-                        &mut client,
-                        &config,
-                        "TUNNEL_UNAVAILABLE",
-                        "Tunnel is unavailable for this route",
-                    )
-                    .await?;
-                    query::handle_ping_pong_local(&mut client, self.threat).await?;
-                    return Ok(());
-                }
-                let mut session = [0u8; 32];
-                fill_random(&mut session)?;
-                let request = tun::ControlMessage::Status {
-                    id: hex::encode(session),
-                    host: handshake.server_address.to_string(),
-                    target: backend_addr,
-                    port: handshake.server_port,
-                    protocol_version: handshake.protocol_version,
-                    client_addr: Some(client_addr),
-                    proxy_protocol: route.proxied(),
-                };
-                match self
-                    .tunnels
-                    .request_control_status(key_id, SessionToken(session), request)
-                    .await
-                {
-                    Ok(json) => {
-                        if route.cache_query() {
-                            self.router
-                                .query_cache()
-                                .set(route_id, json.as_bytes().to_vec())
-                                .await;
-                        }
-                        query::send_status_response(&mut client, json.as_bytes()).await?;
-                        query::handle_ping_pong_local(&mut client, self.threat).await?;
-                    }
-                    Err(err) => {
-                        LureLogger::backend_failure(
-                            Some(&client_addr),
-                            backend_addr,
-                            "edge status",
-                            &err,
-                        );
-                        self.status_error(
-                            &mut client,
-                            &config,
-                            "TUNNEL_UNAVAILABLE",
-                            "Tunnel is unavailable or not ready",
-                        )
-                        .await?;
-                        query::handle_ping_pong_local(&mut client, self.threat).await?;
-                    }
-                }
-                return Ok(());
-            }
 
             // v5+ fast path: agent performs MC status handshake locally, returns just JSON
             if let Some(json) = self
@@ -1231,7 +1163,7 @@ impl Lure {
         _client_addr: SocketAddr,
     ) -> anyhow::Result<Option<String>> {
         let agent_version = self.tunnels.agent_version(key_id).await.unwrap_or(0);
-        if agent_version < tun::V5_VERSION {
+        if agent_version < tun::VERSION {
             return Ok(None);
         }
 
@@ -1297,12 +1229,6 @@ impl Lure {
         let session_token = SessionToken(session_bytes);
         let from = self.tunnel_forward_addr().await?;
         let dispatch = self.tunnel_agent_dispatch().await?;
-        let tunmaster_enabled = matches!(dispatch, TunnelAgentDispatch::Tunmaster(_));
-        let ready = if tunmaster_enabled {
-            Some(self.tunnels.prepare_control_ready(session_token).await)
-        } else {
-            None
-        };
 
         let receiver = self
             .tunnel_agents
@@ -1318,79 +1244,25 @@ impl Lure {
                 &route.auth_mode,
                 dispatch,
             )
-            .await;
-        let mut receiver = match receiver {
-            Ok(receiver) => receiver,
-            Err(err) => {
-                self.tunnels.clear_control_ready(session_token).await;
-                return Err(err);
+            .await?;
+
+        let mut accepted = match timeout(Duration::from_secs(10), receiver).await {
+            Ok(Ok(accepted)) => accepted,
+            Ok(Err(_)) => {
+                self.tunnels
+                    .rollback_local_session(key_id, session_token)
+                    .await;
+                anyhow::bail!("tunnel agent dropped session");
+            }
+            Err(_) => {
+                self.tunnels
+                    .rollback_local_session(key_id, session_token)
+                    .await;
+                anyhow::bail!("tunnel agent connect timeout");
             }
         };
 
-        let accepted = if let Some(ready) = ready {
-            tokio::select! {
-                accepted = &mut receiver => {
-                    self.tunnels.clear_control_ready(session_token).await;
-                    match accepted {
-                        Ok(accepted) => Some(accepted),
-                        Err(_) => {
-                            self.tunnels
-                                .rollback_local_session(key_id, session_token)
-                                .await;
-                            anyhow::bail!("tunnel agent dropped session");
-                        }
-                    }
-                }
-                ready_res = timeout(Duration::from_secs(8), ready) => {
-                    match ready_res {
-                        Ok(Ok(Ok(()))) => None,
-                        Ok(Ok(Err(err))) => {
-                            self.tunnels
-                                .rollback_local_session(key_id, session_token)
-                                .await;
-                            return Err(err);
-                        }
-                        Ok(Err(_)) => {
-                            self.tunnels.clear_control_ready(session_token).await;
-                            self.tunnels
-                                .rollback_local_session(key_id, session_token)
-                                .await;
-                            anyhow::bail!("tunnel backend readiness channel closed");
-                        }
-                        Err(_) => {
-                            self.tunnels.clear_control_ready(session_token).await;
-                            self.tunnels
-                                .rollback_local_session(key_id, session_token)
-                                .await;
-                            anyhow::bail!("tunnel backend readiness timeout");
-                        }
-                    }
-                }
-            }
-        } else {
-            None
-        };
-
-        let mut accepted = match accepted {
-            Some(accepted) => accepted,
-            None => match timeout(Duration::from_secs(10), receiver).await {
-                Ok(Ok(accepted)) => accepted,
-                Ok(Err(_)) => {
-                    self.tunnels
-                        .rollback_local_session(key_id, session_token)
-                        .await;
-                    anyhow::bail!("tunnel agent dropped session");
-                }
-                Err(_) => {
-                    self.tunnels
-                        .rollback_local_session(key_id, session_token)
-                        .await;
-                    anyhow::bail!("tunnel agent connect timeout");
-                }
-            },
-        };
-
-        if route.proxied() && accepted.agent_version < tun::V5_VERSION {
+        if route.proxied() && accepted.agent_version < tun::VERSION {
             let config = self.config_snapshot().await;
             let header = backend::proxy_protocol_header(&config, client_addr)?;
             accepted.connection.write_all(header).await?;
@@ -1406,13 +1278,15 @@ impl Lure {
         let key_id = TokenKeyId(hello.key_id);
         match hello.intent {
             tun::Intent::Listen => {
+                let idle_timeout = self.config_snapshot().await.tunnel.idle_timeout();
                 self.tunnels
-                    .register_listener(
+                    .register_listener_with_idle_timeout(
                         key_id,
                         hello.timestamp,
                         hello.hmac,
                         connection,
                         hello.version,
+                        idle_timeout,
                     )
                     .await?;
             }
@@ -1481,14 +1355,6 @@ impl Lure {
                     )
                     .await?;
             }
-            tun::Intent::Control => {
-                if hello.version < tun::VERSION {
-                    anyhow::bail!("control connection requires current tunnel wire version");
-                }
-                self.tunnels
-                    .register_control(key_id, hello.timestamp, hello.hmac, connection)
-                    .await?;
-            }
         }
         Ok(())
     }
@@ -1542,18 +1408,21 @@ impl Lure {
     }
 
     async fn tunnel_agent_dispatch(&self) -> anyhow::Result<TunnelAgentDispatch> {
-        let config = self.config.read().await;
-        if let Some(url) = configured_tunmaster_url(&config) {
-            return Ok(TunnelAgentDispatch::Tunmaster(url.to_owned()));
-        }
-        let master_url = config.tunnel.master_url.clone();
-        drop(config);
-        let Some(master_url) = master_url.filter(|value| !value.trim().is_empty()) else {
-            return Ok(TunnelAgentDispatch::LocalAgent);
+        let (master_url, tunmaster_url) = {
+            let config = self.config.read().await;
+            (
+                config.tunnel.master_url.clone(),
+                configured_tunmaster_url(&config).map(str::to_owned),
+            )
         };
-        Ok(TunnelAgentDispatch::Master(resolve_socket_addr(
-            &master_url,
-        )?))
+        let binary = match master_url.filter(|value| !value.trim().is_empty()) {
+            Some(master_url) => BinaryTunnelDispatch::Master(resolve_socket_addr(&master_url)?),
+            None => BinaryTunnelDispatch::LocalAgent,
+        };
+        Ok(TunnelAgentDispatch {
+            binary,
+            tunmaster_url,
+        })
     }
 
     async fn tunnel_forward_addr(&self) -> anyhow::Result<SocketAddr> {

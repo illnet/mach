@@ -378,7 +378,7 @@ pub(super) fn run_sign(args: SignArgs) -> anyhow::Result<()> {
     });
 
     let session = match intent {
-        Intent::Listen | Intent::Beacon | Intent::Control => None,
+        Intent::Listen | Intent::Beacon => None,
         Intent::Connect => {
             let s = args
                 .session

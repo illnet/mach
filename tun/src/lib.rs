@@ -1,42 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-use serde::{Deserialize, Serialize};
-
 pub use net::sock;
 pub mod client;
-
-/// Typed NDJSON messages exchanged over a v6 `Intent::Control` connection.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ControlMessage {
-    Status {
-        id: String,
-        host: String,
-        target: SocketAddr,
-        port: u16,
-        protocol_version: i32,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        client_addr: Option<SocketAddr>,
-        #[serde(default)]
-        proxy_protocol: bool,
-    },
-    StatusResult {
-        id: String,
-        ok: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        json: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        error: Option<String>,
-    },
-    BackendReady {
-        id: String,
-        ok: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        error: Option<String>,
-    },
-    Heartbeat,
-    Close,
-}
 
 #[derive(Debug, thiserror::Error)]
 /// Errors produced while encoding/decoding tunnel protocol frames.
@@ -62,9 +27,7 @@ pub enum TunnelError {
 /// Fixed protocol magic prefix.
 pub const MAGIC: [u8; 4] = *b"LTUN";
 /// Current tunnel wire protocol version.
-pub const VERSION: u8 = 6;
-/// Previous wire format version with status query support.
-pub const V5_VERSION: u8 = 5;
+pub const VERSION: u8 = 5;
 /// Previous wire format version with inline target + client address support.
 pub const V4_VERSION: u8 = 4;
 /// Previous wire format version with forward intent support.
@@ -82,7 +45,6 @@ pub enum Intent {
     Forward = 3,
     Beacon = 4,
     Query = 5,
-    Control = 6,
 }
 
 impl Intent {
@@ -93,7 +55,6 @@ impl Intent {
             3 => Ok(Self::Forward),
             4 => Ok(Self::Beacon),
             5 => Ok(Self::Query),
-            6 => Ok(Self::Control),
             other => Err(TunnelError::InvalidIntent(other)),
         }
     }
@@ -212,7 +173,6 @@ pub fn decode_agent_hello(buf: &[u8]) -> Result<Option<(AgentHello, usize)>, Tun
 
     let version = buf[4];
     if version != VERSION
-        && version != V5_VERSION
         && version != V4_VERSION
         && version != V3_VERSION
         && version != LEGACY_VERSION
@@ -233,10 +193,7 @@ pub fn decode_agent_hello(buf: &[u8]) -> Result<Option<(AgentHello, usize)>, Tun
     if version < V4_VERSION && matches!(intent, Intent::Beacon) {
         return Err(TunnelError::UnsupportedVersion(version));
     }
-    if version < V5_VERSION && matches!(intent, Intent::Query) {
-        return Err(TunnelError::UnsupportedVersion(version));
-    }
-    if version < VERSION && matches!(intent, Intent::Control) {
+    if version < VERSION && matches!(intent, Intent::Query) {
         return Err(TunnelError::UnsupportedVersion(version));
     }
 
@@ -252,7 +209,7 @@ pub fn decode_agent_hello(buf: &[u8]) -> Result<Option<(AgentHello, usize)>, Tun
 
     let mut consumed = 54;
     let (session, forward, query) = match intent {
-        Intent::Listen | Intent::Control => (None, None, None),
+        Intent::Listen => (None, None, None),
         Intent::Connect => {
             if buf.len() < consumed + 32 {
                 return Ok(None);
@@ -339,10 +296,7 @@ pub fn decode_agent_hello(buf: &[u8]) -> Result<Option<(AgentHello, usize)>, Tun
 
 /// Encodes `AgentHello` into output buffer.
 pub fn encode_agent_hello(hello: &AgentHello, out: &mut Vec<u8>) -> Result<(), TunnelError> {
-    if hello.version < V5_VERSION && matches!(hello.intent, Intent::Query) {
-        return Err(TunnelError::UnsupportedVersion(hello.version));
-    }
-    if hello.version < VERSION && matches!(hello.intent, Intent::Control) {
+    if hello.version < VERSION && matches!(hello.intent, Intent::Query) {
         return Err(TunnelError::UnsupportedVersion(hello.version));
     }
 
@@ -353,7 +307,7 @@ pub fn encode_agent_hello(hello: &AgentHello, out: &mut Vec<u8>) -> Result<(), T
                 return Err(TunnelError::InvalidIntent(hello.intent as u8));
             }
         }
-        Intent::Listen | Intent::Control => {
+        Intent::Listen => {
             if hello.session.is_some() || hello.forward.is_some() || hello.query.is_some() {
                 return Err(TunnelError::InvalidIntent(hello.intent as u8));
             }
@@ -382,7 +336,7 @@ pub fn encode_agent_hello(hello: &AgentHello, out: &mut Vec<u8>) -> Result<(), T
     out.extend_from_slice(&hello.timestamp.to_be_bytes());
     out.extend_from_slice(&hello.hmac);
     match hello.intent {
-        Intent::Listen | Intent::Control => {}
+        Intent::Listen => {}
         Intent::Connect => {
             out.extend_from_slice(&hello.session.expect("validated above"));
         }
@@ -1645,90 +1599,6 @@ mod tests {
         );
 
         assert_ne!(hmac1, hmac2);
-    }
-
-    #[test]
-    fn encodes_and_decodes_v6_control_hello() {
-        let hello = AgentHello {
-            version: VERSION,
-            intent: Intent::Control,
-            key_id: [0x11; 8],
-            timestamp: 1_700_000_000,
-            hmac: [0x22; 32],
-            session: None,
-            forward: None,
-            query: None,
-        };
-        let mut buf = Vec::new();
-        encode_agent_hello(&hello, &mut buf).expect("encode v6 control");
-        let (decoded, consumed) = decode_agent_hello(&buf)
-            .expect("decode v6 control")
-            .expect("complete frame");
-        assert_eq!(consumed, buf.len());
-        assert_eq!(decoded, hello);
-    }
-
-    #[test]
-    fn rejects_control_intent_on_v5_hello() {
-        let hello = AgentHello {
-            version: V5_VERSION,
-            intent: Intent::Control,
-            key_id: [0x11; 8],
-            timestamp: 1_700_000_000,
-            hmac: [0x22; 32],
-            session: None,
-            forward: None,
-            query: None,
-        };
-        let mut buf = Vec::new();
-        assert!(matches!(
-            encode_agent_hello(&hello, &mut buf),
-            Err(TunnelError::UnsupportedVersion(V5_VERSION))
-        ));
-
-        let mut valid_v6 = Vec::new();
-        encode_agent_hello(
-            &AgentHello {
-                version: VERSION,
-                ..hello
-            },
-            &mut valid_v6,
-        )
-        .expect("encode v6");
-        valid_v6[4] = V5_VERSION;
-        assert!(matches!(
-            decode_agent_hello(&valid_v6),
-            Err(TunnelError::UnsupportedVersion(V5_VERSION))
-        ));
-    }
-
-    #[test]
-    fn round_trips_control_messages_ndjson() {
-        let status = ControlMessage::Status {
-            id: "ab".repeat(32),
-            host: "play.example.com".to_string(),
-            target: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 25565),
-            port: 25565,
-            protocol_version: 767,
-            client_addr: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)), 50000)),
-            proxy_protocol: true,
-        };
-        let json = serde_json::to_string(&status).expect("serialize status");
-        assert!(json.contains("\"kind\":\"status\""));
-        let parsed: ControlMessage = serde_json::from_str(&json).expect("deserialize status");
-        assert_eq!(parsed, status);
-
-        let ready = ControlMessage::BackendReady {
-            id: "cd".repeat(32),
-            ok: false,
-            error: Some("backend refused".to_string()),
-        };
-        let parsed_ready: ControlMessage =
-            serde_json::from_str(&serde_json::to_string(&ready).unwrap()).unwrap();
-        assert_eq!(parsed_ready, ready);
-
-        let hb: ControlMessage = serde_json::from_str(r#"{"kind":"heartbeat"}"#).unwrap();
-        assert_eq!(hb, ControlMessage::Heartbeat);
     }
 
     // v2 only: no protocol flags.
