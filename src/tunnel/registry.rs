@@ -242,6 +242,7 @@ impl TunnelRegistry {
 
             loop {
                 let maybe_cmd = tokio::select! {
+                    biased;
                     cmd = rx.recv() => cmd,
                     _ = keepalive_interval.tick(), if agent_version >= tun::VERSION => {
                         Some(TunnelCommand::Affirmation([0u8; 32]))
@@ -252,6 +253,7 @@ impl TunnelRegistry {
                             key_id_prefix(&key_id.0),
                             idle_timeout.unwrap_or_default()
                         );
+                        rx.close();
                         let _ = connection.shutdown().await;
                         break;
                     }
@@ -356,6 +358,8 @@ impl TunnelRegistry {
             )
         };
 
+        self.agent_registered.notify_waiters();
+
         if let Some(old) = old {
             LureLogger::tunnel_agent_replaced(
                 &key_id_prefix(&key_id.0),
@@ -425,46 +429,60 @@ impl TunnelRegistry {
         ttl: u8,
         client_addr: Option<SocketAddr>,
     ) -> anyhow::Result<()> {
-        {
-            let tokens = self.tokens.read().await;
-            if !tokens.contains_key(&key_id) {
-                anyhow::bail!("tunnel token not registered for key_id");
-            }
-        }
+        self.forward_request_to_agent_with_wait(
+            key_id, session, request, ttl, client_addr, false,
+        )
+        .await
+    }
 
-        {
-            let mut agents = self.agents.write().await;
-            if let Some(agent) = agents.get_mut(&key_id) {
-                agent.offers_sent = agent.offers_sent.saturating_add(1);
+    pub(super) async fn forward_request_to_agent_with_wait(
+        &self,
+        key_id: TokenKeyId,
+        session: SessionToken,
+        request: tun::TunnelAgentRequest,
+        ttl: u8,
+        client_addr: Option<SocketAddr>,
+        wait_for_listener: bool,
+    ) -> anyhow::Result<()> {
+        let deliver = async {
+            loop {
+                // Register for wakeups before checking the map to catch concurrent registration.
+                let registered = self.agent_registered.notified();
+                if !self.tokens.read().await.contains_key(&key_id) {
+                    anyhow::bail!("tunnel token not registered for key_id");
+                }
+                let agent_tx = self.agents.write().await.get_mut(&key_id).map(|agent| {
+                    agent.offers_sent = agent.offers_sent.saturating_add(1);
+                    agent.tx.clone()
+                });
+                if let Some(tx) = agent_tx
+                    && tx.send(TunnelCommand::ForwardRequest {
+                        session,
+                        ttl,
+                        request,
+                        client_addr,
+                    })
+                    .await
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+                if !wait_for_listener {
+                    LureLogger::tunnel_agent_missing(
+                        &key_id_prefix(&key_id.0),
+                        &format!("{:02x}", session.0[0]),
+                    );
+                    anyhow::bail!("no active tunnel agent available for key_id");
+                }
+                registered.await;
             }
-        }
-
-        let agent_tx = { self.agents.read().await.get(&key_id).map(|a| a.tx.clone()) };
-        let Some(agent_tx) = agent_tx else {
-            LureLogger::tunnel_agent_missing(
-                &key_id_prefix(&key_id.0),
-                &format!("{:02x}", session.0[0]),
-            );
-            anyhow::bail!("no active tunnel agent registered for key_id");
         };
-
-        if agent_tx
-            .send(TunnelCommand::ForwardRequest {
-                session,
-                ttl,
-                request,
-                client_addr,
-            })
-            .await
-            .is_ok()
-        {
-            Ok(())
+        if wait_for_listener {
+            timeout(ACK_TIMEOUT, deliver)
+                .await
+                .context("timed out delivering tunnel offer to a binary listener")?
         } else {
-            LureLogger::tunnel_agent_missing(
-                &key_id_prefix(&key_id.0),
-                &format!("{:02x}", session.0[0]),
-            );
-            anyhow::bail!("failed to notify tunnel agent")
+            deliver.await
         }
     }
 

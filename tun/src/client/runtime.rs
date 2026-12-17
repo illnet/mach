@@ -218,12 +218,9 @@ const HEALTH_BEACON_RECONNECT_AFTER: u8 = 2;
 
 #[derive(Deserialize)]
 struct TunmasterOffer {
-    id: String,
-    key_id: String,
+    #[serde(rename = "tunnelIp")]
     edge: SocketAddr,
-    target: SocketAddr,
-    client_addr: Option<SocketAddr>,
-    expires_at: u64,
+    token: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -411,59 +408,17 @@ async fn consume_offer(
     shared: &Arc<SharedState>,
     on_demand: &OnDemandListeners,
 ) -> anyhow::Result<()> {
-    let now = unix_millis()?;
-    if offer.key_id != config.label || offer.expires_at <= now {
-        return Ok(());
-    }
-    if offer.expires_at > now.saturating_add(30_000) {
-        return Ok(());
-    }
-    if !endpoint_matches_edge(&config.endpoints, offer.edge).await {
+    let _: [u8; 32] = hex::decode(&offer.token)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid offer token"))?;
+    if endpoint_matches_edge(&config.endpoints, offer.edge).await {
+        on_demand.ensure(offer.edge, config.clone(), Arc::clone(shared));
+    } else {
         warn!(
             "ignoring tunmaster offer for {}: unconfigured Mach edge {}",
             config.label, offer.edge
         );
-        return Ok(());
     }
-    let now = unix_millis()?;
-    if offer.expires_at <= now || offer.expires_at > now.saturating_add(30_000) {
-        return Ok(());
-    }
-    let bytes = hex::decode(&offer.id)?;
-    let session: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("invalid offer id"))?;
-    let Some(permit) = shared.try_acquire_session_permit(session) else {
-        return Ok(());
-    };
-    if !shared
-        .claim_session_until(session, offer.expires_at, now)
-        .await
-    {
-        debug!(
-            "dropping duplicate tunmaster offer: session={:02x}",
-            session[0]
-        );
-        return Ok(());
-    }
-    on_demand.ensure(offer.edge, config.clone(), Arc::clone(shared));
-    let config = config.clone();
-    let shared = Arc::clone(shared);
-    spawn_backend_task(async move {
-        if let Err(err) = handle_session(
-            shared,
-            permit,
-            offer.edge,
-            config,
-            session,
-            offer.client_addr,
-            Some(offer.target),
-        )
-        .await
-        {
-            error!("tunmaster session failed: {err}");
-        }
-    });
     Ok(())
 }
 
@@ -479,12 +434,13 @@ async fn listen_tunmaster_once(
         .build()?;
     let url = format!("{}/v1/offers", url.trim_end_matches('/'));
     let credential = format!("{}:{}", config.label, hex::encode(config.secret));
-    let mut response = client
-        .get(url)
-        .bearer_auth(credential)
-        .send()
-        .await?
-        .error_for_status()?;
+    let mut response = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.get(url).bearer_auth(credential).send(),
+    )
+    .await
+    .context("timed out waiting for Tunmaster SSE response headers")??
+    .error_for_status()?;
     *connected = true;
     let mut pending = Vec::new();
     let mut parser = SseParser::default();
@@ -1399,12 +1355,8 @@ mod tests {
 
         // Subsequent valid offer still parses cleanly
         let valid_json = concat!(
-            "{\"id\":\"0000000000000000000000000000000000000000000000000000000000000001\",",
-            "\"key_id\":\"0102030405060708\",",
-            "\"edge\":\"127.0.0.1:25565\",",
-            "\"target\":\"127.0.0.1:25566\",",
-            "\"client_addr\":null,",
-            "\"expires_at\":9999999999999}"
+            r#"{"tunnelIp":"127.0.0.1:25565","#,
+            r#""token":"0000000000000000000000000000000000000000000000000000000000000001"}"#
         );
         assert_eq!(parser.feed_line(b"event: offer").unwrap(), None);
         let data_line = format!("data: {valid_json}");
@@ -1412,7 +1364,7 @@ mod tests {
         let good = parser.feed_line(b"").unwrap().unwrap();
         assert_eq!(good.event.as_deref(), Some("offer"));
         let offer: TunmasterOffer = serde_json::from_str(&good.data).unwrap();
-        assert_eq!(offer.key_id, "0102030405060708");
+        assert_eq!(offer.edge, "127.0.0.1:25565".parse().unwrap());
     }
 
     #[test]

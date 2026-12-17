@@ -225,6 +225,7 @@ pub struct TunnelRegistry {
     agents: RwLock<HashMap<TokenKeyId, AgentRecord>>,
     /// Monotonic id for per-key agent generations.
     agent_gen: std::sync::atomic::AtomicU64,
+    agent_registered: tokio::sync::Notify,
     /// Pending sessions
     pending: RwLock<HashMap<SessionToken, PendingSession>>,
     /// Pending query responses
@@ -285,6 +286,7 @@ impl Default for TunnelRegistry {
             pending_query: RwLock::new(HashMap::new()),
             expired_sessions: std::sync::atomic::AtomicU64::new(0),
             agent_gen: std::sync::atomic::AtomicU64::new(1),
+            agent_registered: tokio::sync::Notify::new(),
             endpoint_cache: tokio::sync::RwLock::new(Vec::new()),
         }
     }
@@ -297,7 +299,6 @@ impl TunnelAgentController {
     }
 
     async fn forward_request_to_tunmaster(
-        &self,
         request: &MasterForwardTunnelRequest,
         base_url: &str,
     ) -> anyhow::Result<()> {
@@ -305,11 +306,9 @@ impl TunnelAgentController {
             .context("TUNMASTER_API_TOKEN is required for Tunmaster offers")?;
         let url = format!("{}/v1/offers", base_url.trim_end_matches('/'));
         let offer = serde_json::json!({
-            "id": hex::encode(request.session.0),
+            "token": hex::encode(request.session.0),
             "key_id": hex::encode(request.tunnel_id.0),
-            "edge": request.tunnel_agent_request.from.to_string(),
-            "target": request.tunnel_agent_request.to.to_string(),
-            "client_addr": request.client_addr.map(|addr| addr.to_string()),
+            "tunnelIp": request.tunnel_agent_request.from.to_string(),
             "expires_at": std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64 + 10_000,
         });
@@ -346,65 +345,77 @@ impl TunnelAgentController {
         let registry = Arc::clone(&self.registry);
         let binary_dispatch = dispatch.binary;
         let binary_request = request;
+        let wait_for_listener = dispatch.tunmaster_url.is_some();
         let binary_fut = async move {
+            let send_local = |wait_for_listener| {
+                registry.forward_request_to_agent_with_wait(
+                    tunnel_id,
+                    session,
+                    binary_request.tunnel_agent_request,
+                    0,
+                    binary_request.client_addr,
+                    wait_for_listener,
+                )
+            };
             match binary_dispatch {
-                BinaryTunnelDispatch::LocalAgent => {
-                    registry
-                        .forward_request_to_agent(
-                            tunnel_id,
-                            session,
-                            binary_request.tunnel_agent_request,
-                            0,
-                            binary_request.client_addr,
-                        )
-                        .await
-                }
+                BinaryTunnelDispatch::LocalAgent => send_local(wait_for_listener).await,
                 BinaryTunnelDispatch::Master(master_addr) => {
-                    Self::forward_request_to_master_with_registry(
+                    let forward_to_master = Self::forward_request_to_master_with_registry(
                         &registry,
                         MasterForwardTunnelRequest {
                             ttl: binary_request.ttl.max(1),
                             ..binary_request
                         },
                         master_addr,
-                    )
-                    .await
+                    );
+                    if !wait_for_listener {
+                        return forward_to_master.await;
+                    }
+                    // SSE wakes a listener on the ingress edge, even in master mode.
+                    let mut master = std::pin::pin!(forward_to_master);
+                    let mut local = std::pin::pin!(send_local(true));
+                    tokio::select! {
+                        result = &mut master => match result {
+                            Ok(()) => Ok(()),
+                            Err(err) => local.await.context(err),
+                        },
+                        result = &mut local => match result {
+                            Ok(()) => Ok(()),
+                            Err(err) => master.await.context(err),
+                        },
+                    }
                 }
             }
         };
 
         let dispatch_result = match dispatch.tunmaster_url {
             Some(url) => {
-                let (bin_tx, mut bin_rx) = oneshot::channel();
-                let _ = spawn_named("tunnel-binary-dispatch", async move {
-                    let res = binary_fut.await;
-                    if let Err(res) = bin_tx.send(res)
-                        && let Err(err) = res
-                    {
-                        debug!(
-                            "tunnel: binary offer dispatch failed (Tunmaster succeeded): {err}"
-                        );
+                let binary = spawn_named("tunnel-binary-dispatch", binary_fut);
+                let mut binary = std::pin::pin!(async move { binary?.await? });
+
+                // Dropping either join handle leaves that dispatch running.
+                let tunmaster = spawn_named("tunnel-tunmaster-dispatch", async move {
+                    let result = Self::forward_request_to_tunmaster(&request, &url).await;
+                    if let Err(err) = &result {
+                        log::warn!("tunnel: Tunmaster offer dispatch failed: {err}");
                     }
+                    result
                 });
-                let tunmaster_res = self.forward_request_to_tunmaster(&request, &url).await;
-                match tunmaster_res {
-                    Ok(()) => {
-                        if let Ok(Err(err)) = bin_rx.try_recv() {
-                            debug!(
-                                "tunnel: binary offer dispatch failed (Tunmaster succeeded): {err}"
-                            );
-                        }
-                        Ok(())
-                    }
-                    Err(tm_err) => {
-                        let binary_res = bin_rx.await.unwrap_or_else(|_| {
-                            Err(anyhow::anyhow!("binary dispatch task dropped"))
-                        });
-                        combine_dispatch_results(binary_res, Some(Err(tm_err)))
-                    }
+                let mut tunmaster = std::pin::pin!(async move { tunmaster?.await? });
+
+                tokio::select! {
+                    biased;
+                    result = &mut binary => match result {
+                        Ok(()) => Ok(()),
+                        Err(err) => combine_dispatch_results(Err(err), Some(tunmaster.await)),
+                    },
+                    result = &mut tunmaster => match result {
+                        Ok(()) => Ok(()),
+                        Err(err) => combine_dispatch_results(binary.await, Some(Err(err))),
+                    },
                 }
             }
-            None => combine_dispatch_results(binary_fut.await, None),
+            None => binary_fut.await,
         };
 
         if let Err(err) = dispatch_result {
@@ -543,11 +554,7 @@ pub(crate) fn combine_dispatch_results(
     tunmaster: Option<anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
     match (binary, tunmaster) {
-        (Ok(()), None) | (Ok(()), Some(Ok(()))) => Ok(()),
-        (Ok(()), Some(Err(err))) => {
-            log::warn!("tunnel: Tunmaster offer dispatch failed (binary succeeded): {err}");
-            Ok(())
-        }
+        (Ok(()), _) => Ok(()),
         (Err(err), Some(Ok(()))) => {
             debug!("tunnel: binary offer dispatch failed (Tunmaster succeeded): {err}");
             Ok(())
