@@ -223,7 +223,7 @@ pub struct TunnelRegistry {
     pending: RwLock<HashMap<SessionToken, PendingSession>>,
     /// Pending query responses
     pending_query: RwLock<HashMap<SessionToken, oneshot::Sender<TunnelStatusResponse>>>,
-    control_agents: RwLock<HashMap<TokenKeyId, mpsc::Sender<serde_json::Value>>>,
+    control_agents: RwLock<HashMap<TokenKeyId, mpsc::Sender<tun::ControlMessage>>>,
     control_queries: RwLock<HashMap<SessionToken, oneshot::Sender<anyhow::Result<String>>>>,
     control_ready: RwLock<HashMap<SessionToken, oneshot::Sender<anyhow::Result<()>>>>,
     /// Expired sessions counter
@@ -451,7 +451,7 @@ impl TunnelAgentController {
         );
 
         let hello = tun::AgentHello {
-            version: tun::VERSION,
+            version: tun::V5_VERSION,
             intent: tun::Intent::Forward,
             key_id: request.tunnel_id.0,
             timestamp,

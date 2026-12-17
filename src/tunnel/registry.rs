@@ -22,9 +22,9 @@ impl TunnelRegistry {
         let mut ack = Vec::new();
         tun::encode_server_msg(&tun::ServerMsg::ForwardAck(hmac), &mut ack);
         connection.write_all(ack).await?;
-        let (tx, mut rx) = mpsc::channel::<serde_json::Value>(64);
+        let (tx, mut rx) = mpsc::channel::<tun::ControlMessage>(64);
         if let Some(previous) = self.control_agents.write().await.insert(key_id, tx.clone()) {
-            let _ = previous.try_send(serde_json::json!({"kind": "close"}));
+            let _ = previous.try_send(tun::ControlMessage::Close);
         }
         let registry = Arc::clone(self);
         spawn_named("tunnel-edge-control", async move {
@@ -34,10 +34,16 @@ impl TunnelRegistry {
                 tokio::select! {
                     command = rx.recv() => {
                         let Some(command) = command else { break };
-                        if command["kind"] == "close" { break }
-                        let mut line = command.to_string().into_bytes();
+                        if matches!(command, tun::ControlMessage::Close) {
+                            break;
+                        }
+                        let Ok(mut line) = serde_json::to_vec(&command) else {
+                            continue;
+                        };
                         line.push(b'\n');
-                        if connection.write_all(line).await.is_err() { break }
+                        if connection.write_all(line).await.is_err() {
+                            break;
+                        }
                     }
                     result = connection.read_chunk(std::mem::take(&mut read_buffer)) => {
                         let Ok((count, next)) = result else { break };
@@ -47,33 +53,11 @@ impl TunnelRegistry {
                         if buffer.len() > 128 * 1024 { break }
                         while let Some(end) = buffer.iter().position(|byte| *byte == b'\n') {
                             let line: Vec<u8> = buffer.drain(..=end).collect();
-                            let Ok(message) = serde_json::from_slice::<serde_json::Value>(&line) else { continue };
-                            if message["kind"] == "status_result" {
-                                if let Some(id) = message["id"].as_str()
-                                    && let Ok(bytes) = hex::decode(id)
-                                    && let Ok(session) = <[u8; 32]>::try_from(bytes.as_slice())
-                                {
-                                    if let Some(reply) = registry.control_queries.write().await.remove(&SessionToken(session)) {
-                                        let answer = if message["ok"] == true {
-                                            message["json"].as_str().map(str::to_owned).ok_or_else(|| anyhow::anyhow!("missing status JSON"))
-                                        } else {
-                                            Err(anyhow::anyhow!("{}", message["error"].as_str().unwrap_or("backend status failed")))
-                                        };
-                                        let _ = reply.send(answer);
-                                    }
-                                }
-                            } else if message["kind"] == "backend_ready" {
-                                if let Some(id) = message["id"].as_str()
-                                    && let Ok(bytes) = hex::decode(id)
-                                    && let Ok(session) = <[u8; 32]>::try_from(bytes.as_slice())
-                                    && let Some(reply) = registry.control_ready.write().await.remove(&SessionToken(session))
-                                {
-                                    let answer = if message["ok"] == true { Ok(()) } else {
-                                        Err(anyhow::anyhow!("{}", message["error"].as_str().unwrap_or("backend connection failed")))
-                                    };
-                                    let _ = reply.send(answer);
-                                }
-                            }
+                            let Ok(message) = serde_json::from_slice::<tun::ControlMessage>(&line)
+                            else {
+                                continue;
+                            };
+                            registry.handle_control_message(message).await;
                         }
                     }
                 }
@@ -92,11 +76,56 @@ impl TunnelRegistry {
         Ok(())
     }
 
+    pub(super) async fn handle_control_message(&self, message: tun::ControlMessage) {
+        match message {
+            tun::ControlMessage::StatusResult {
+                id,
+                ok,
+                json,
+                error,
+            } => {
+                let Some(session) = parse_session_token(&id) else {
+                    return;
+                };
+                if let Some(reply) = self.control_queries.write().await.remove(&session) {
+                    let answer = if ok {
+                        json.ok_or_else(|| anyhow::anyhow!("missing status JSON"))
+                    } else {
+                        Err(anyhow::anyhow!(
+                            "{}",
+                            error.as_deref().unwrap_or("backend status failed")
+                        ))
+                    };
+                    let _ = reply.send(answer);
+                }
+            }
+            tun::ControlMessage::BackendReady { id, ok, error } => {
+                let Some(session) = parse_session_token(&id) else {
+                    return;
+                };
+                if let Some(reply) = self.control_ready.write().await.remove(&session) {
+                    let answer = if ok {
+                        Ok(())
+                    } else {
+                        Err(anyhow::anyhow!(
+                            "{}",
+                            error.as_deref().unwrap_or("backend connection failed")
+                        ))
+                    };
+                    let _ = reply.send(answer);
+                }
+            }
+            tun::ControlMessage::Status { .. }
+            | tun::ControlMessage::Heartbeat
+            | tun::ControlMessage::Close => {}
+        }
+    }
+
     pub async fn request_control_status(
         &self,
         key_id: TokenKeyId,
         session: SessionToken,
-        request: serde_json::Value,
+        request: tun::ControlMessage,
     ) -> anyhow::Result<String> {
         let sender = self
             .control_agents
@@ -128,7 +157,9 @@ impl TunnelRegistry {
             AuthMode::Public => anyhow::bail!("public routes require different handling"),
             AuthMode::Protected => Ok(()),
             AuthMode::Restricted { allowed_tokens } if allowed_tokens.contains(&key_id.0) => Ok(()),
-            AuthMode::Restricted { .. } => anyhow::bail!("key_id not authorized for this route"),
+            AuthMode::Restricted { .. } => {
+                anyhow::bail!("key_id not authorized for this route (restricted auth_mode)")
+            }
         }
     }
 
@@ -460,31 +491,9 @@ impl TunnelRegistry {
         target: SocketAddr,
         auth_mode: &AuthMode,
     ) -> anyhow::Result<oneshot::Receiver<AcceptedTunnelConnection>> {
-        // If the key_id isn't currently registered, don't offer a session (prevents
-        // offering to stale/removed tokens and avoids pending-session leaks).
-        {
-            let tokens = self.tokens.read().await;
-            if !tokens.contains_key(&key_id) {
-                anyhow::bail!("tunnel token not registered for key_id");
-            }
-        }
-
-        // Check if this key_id is authorized for this route
-        match auth_mode {
-            AuthMode::Public => {
-                // Public routes don't use tunnel auth
-                anyhow::bail!("public routes require different handling");
-            }
-            AuthMode::Protected => {
-                // Any valid token (already validated) can access
-            }
-            AuthMode::Restricted { allowed_tokens } => {
-                // Only specific tokens allowed
-                if !allowed_tokens.contains(&key_id.0) {
-                    anyhow::bail!("key_id not authorized for this route (restricted auth_mode)");
-                }
-            }
-        }
+        // If the key_id isn't currently registered or authorized, don't offer a session
+        // (prevents offering to stale/removed tokens and avoids pending-session leaks).
+        self.authorize_route_key(key_id, auth_mode).await?;
 
         let (tx, rx) = oneshot::channel();
         {
@@ -910,6 +919,12 @@ impl TunnelRegistry {
     }
 }
 
+fn parse_session_token(id: &str) -> Option<SessionToken> {
+    let bytes = hex::decode(id).ok()?;
+    let session = <[u8; 32]>::try_from(bytes.as_slice()).ok()?;
+    Some(SessionToken(session))
+}
+
 fn parse_key_id(key_id_str: &str) -> anyhow::Result<[u8; 8]> {
     let trimmed = key_id_str.trim();
     if trimmed.len() != 16 {
@@ -1024,5 +1039,143 @@ mod tests {
             }
             other => panic!("unexpected server msg: {other:?}"),
         }
+    }
+
+    #[test]
+    fn parse_session_token_validates_hex_and_length() {
+        let expected = [0xAB; 32];
+        let valid = hex::encode(expected);
+        assert_eq!(parse_session_token(&valid), Some(SessionToken(expected)));
+        assert_eq!(parse_session_token(&valid.to_uppercase()), Some(SessionToken(expected)));
+        assert_eq!(parse_session_token(&valid[..62]), None);
+        assert_eq!(parse_session_token(&format!("{valid}00")), None);
+        assert_eq!(parse_session_token(&"zz".repeat(32)), None);
+        assert_eq!(parse_session_token(""), None);
+    }
+
+    #[tokio::test]
+    async fn authorize_route_key_checks_registration_and_auth_modes() {
+        let registry = TunnelRegistry::default();
+        let key_bytes = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77];
+        let other_key = [0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
+        let key_id = TokenKeyId(key_bytes);
+
+        // Unregistered key fails
+        assert!(
+            registry
+                .authorize_route_key(key_id, &AuthMode::Protected)
+                .await
+                .is_err()
+        );
+
+        let entry = TokenEntry {
+            key_id: "0011223344556677".to_string(),
+            secret: "0000000000000000000000000000000000000000000000000000000000000000".to_string(),
+            name: None,
+            zone: None,
+        };
+        registry.upsert_token(&entry).await.unwrap();
+
+        // Public routes are rejected
+        assert!(
+            registry
+                .authorize_route_key(key_id, &AuthMode::Public)
+                .await
+                .is_err()
+        );
+
+        // Protected routes allow any registered token
+        assert!(
+            registry
+                .authorize_route_key(key_id, &AuthMode::Protected)
+                .await
+                .is_ok()
+        );
+
+        // Restricted routes allow listed tokens and deny unlisted tokens
+        let allowed = AuthMode::Restricted {
+            allowed_tokens: vec![key_bytes],
+        };
+        let denied = AuthMode::Restricted {
+            allowed_tokens: vec![other_key],
+        };
+        assert!(registry.authorize_route_key(key_id, &allowed).await.is_ok());
+        assert!(registry.authorize_route_key(key_id, &denied).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn handle_control_message_dispatches_status_result_and_backend_ready() {
+        let registry = TunnelRegistry::default();
+
+        // StatusResult ok with JSON
+        let s1 = SessionToken([0x01; 32]);
+        let (tx1, rx1) = oneshot::channel();
+        registry.control_queries.write().await.insert(s1, tx1);
+        registry
+            .handle_control_message(tun::ControlMessage::StatusResult {
+                id: hex::encode(s1.0),
+                ok: true,
+                json: Some("{\"version\":{\"name\":\"1.21\"}}".to_string()),
+                error: None,
+            })
+            .await;
+        assert_eq!(
+            rx1.await.unwrap().unwrap(),
+            "{\"version\":{\"name\":\"1.21\"}}"
+        );
+
+        // StatusResult ok without JSON -> error
+        let s2 = SessionToken([0x02; 32]);
+        let (tx2, rx2) = oneshot::channel();
+        registry.control_queries.write().await.insert(s2, tx2);
+        registry
+            .handle_control_message(tun::ControlMessage::StatusResult {
+                id: hex::encode(s2.0),
+                ok: true,
+                json: None,
+                error: None,
+            })
+            .await;
+        assert!(rx2.await.unwrap().is_err());
+
+        // StatusResult error
+        let s3 = SessionToken([0x03; 32]);
+        let (tx3, rx3) = oneshot::channel();
+        registry.control_queries.write().await.insert(s3, tx3);
+        registry
+            .handle_control_message(tun::ControlMessage::StatusResult {
+                id: hex::encode(s3.0),
+                ok: false,
+                json: None,
+                error: Some("connection refused".to_string()),
+            })
+            .await;
+        let err = rx3.await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("connection refused"));
+
+        // BackendReady ok
+        let s4 = SessionToken([0x04; 32]);
+        let rx4 = registry.prepare_control_ready(s4).await;
+        registry
+            .handle_control_message(tun::ControlMessage::BackendReady {
+                id: hex::encode(s4.0),
+                ok: true,
+                error: None,
+            })
+            .await;
+        assert!(rx4.await.unwrap().is_ok());
+
+        // BackendReady error
+        let s5 = SessionToken([0x05; 32]);
+        let rx5 = registry.prepare_control_ready(s5).await;
+        registry
+            .handle_control_message(tun::ControlMessage::BackendReady {
+                id: hex::encode(s5.0),
+                ok: false,
+                error: Some("backend unreachable".to_string()),
+            })
+            .await;
+        let err = rx5.await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("backend unreachable"));
     }
 }

@@ -49,6 +49,15 @@ fn rpc_url_from_env() -> Option<String> {
     dotenvy::var("MACH_RPC").ok()
 }
 
+fn configured_tunmaster_url(config: &LureConfig) -> Option<&str> {
+    config
+        .tunnel
+        .tunmaster_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+}
+
 /// Read and parse an incoming HAProxy PROXY protocol v2 header from a
 /// freshly-accepted connection, returning the real client address and any
 /// leftover bytes after the header (e.g., pipelined handshake data).
@@ -617,7 +626,7 @@ impl Lure {
                 raw,
             } => (handshake, buffered, raw),
             IngressHello::Tunnel { hello } => {
-                if hello.version < tun::VERSION {
+                if hello.version < tun::V5_VERSION {
                     LureLogger::tunnel_legacy_protocol(
                         &client_addr,
                         hello.version,
@@ -692,12 +701,17 @@ impl Lure {
             .await
         {
             Ok(Ok(packet)) => packet,
-            Ok(Err(err)) => {
-                LureLogger::parser_failure(&client_addr, "client status query request", &err);
-                return Err(err);
-            }
-            Err(err) => {
-                LureLogger::parser_failure(&client_addr, "client status query request", &err);
+            Ok(Err(err)) | Err(err) => {
+                if let Some(ClientFail::Timeout { intent, .. }) = err.downcast_ref::<ClientFail>() {
+                    LureLogger::deadline_missed(
+                        "client status query request",
+                        intent.duration,
+                        Some(&client_addr),
+                        None,
+                    );
+                } else {
+                    LureLogger::parser_failure(&client_addr, "client status query request", &err);
+                }
                 return Err(err);
             }
         };
@@ -770,7 +784,7 @@ impl Lure {
                 return Ok(());
             };
 
-            if config.tunnel.tunmaster_url.is_some() {
+            if configured_tunmaster_url(&config).is_some() {
                 if let Err(err) = self
                     .tunnels
                     .authorize_route_key(key_id, &route.auth_mode)
@@ -794,16 +808,15 @@ impl Lure {
                 }
                 let mut session = [0u8; 32];
                 fill_random(&mut session)?;
-                let request = serde_json::json!({
-                    "kind": "status",
-                    "id": hex::encode(session),
-                    "protocol_version": handshake.protocol_version,
-                    "host": handshake.server_address,
-                    "port": handshake.server_port,
-                    "target": backend_addr.to_string(),
-                    "client_addr": client_addr.to_string(),
-                    "proxy_protocol": route.proxied(),
-                });
+                let request = tun::ControlMessage::Status {
+                    id: hex::encode(session),
+                    host: handshake.server_address.to_string(),
+                    target: backend_addr,
+                    port: handshake.server_port,
+                    protocol_version: handshake.protocol_version,
+                    client_addr: Some(client_addr),
+                    proxy_protocol: route.proxied(),
+                };
                 match self
                     .tunnels
                     .request_control_status(key_id, SessionToken(session), request)
@@ -1306,7 +1319,7 @@ impl Lure {
                 dispatch,
             )
             .await;
-        let receiver = match receiver {
+        let mut receiver = match receiver {
             Ok(receiver) => receiver,
             Err(err) => {
                 self.tunnels.clear_control_ready(session_token).await;
@@ -1314,47 +1327,75 @@ impl Lure {
             }
         };
 
-        if let Some(ready) = ready {
-            match timeout(Duration::from_secs(8), ready).await {
-                Ok(Ok(Ok(()))) => {}
-                Ok(Ok(Err(err))) => {
-                    self.tunnels
-                        .rollback_local_session(key_id, session_token)
-                        .await;
-                    return Err(err);
-                }
-                _ => {
+        let accepted = if let Some(ready) = ready {
+            tokio::select! {
+                accepted = &mut receiver => {
                     self.tunnels.clear_control_ready(session_token).await;
+                    match accepted {
+                        Ok(accepted) => Some(accepted),
+                        Err(_) => {
+                            self.tunnels
+                                .rollback_local_session(key_id, session_token)
+                                .await;
+                            anyhow::bail!("tunnel agent dropped session");
+                        }
+                    }
+                }
+                ready_res = timeout(Duration::from_secs(8), ready) => {
+                    match ready_res {
+                        Ok(Ok(Ok(()))) => None,
+                        Ok(Ok(Err(err))) => {
+                            self.tunnels
+                                .rollback_local_session(key_id, session_token)
+                                .await;
+                            return Err(err);
+                        }
+                        Ok(Err(_)) => {
+                            self.tunnels.clear_control_ready(session_token).await;
+                            self.tunnels
+                                .rollback_local_session(key_id, session_token)
+                                .await;
+                            anyhow::bail!("tunnel backend readiness channel closed");
+                        }
+                        Err(_) => {
+                            self.tunnels.clear_control_ready(session_token).await;
+                            self.tunnels
+                                .rollback_local_session(key_id, session_token)
+                                .await;
+                            anyhow::bail!("tunnel backend readiness timeout");
+                        }
+                    }
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut accepted = match accepted {
+            Some(accepted) => accepted,
+            None => match timeout(Duration::from_secs(10), receiver).await {
+                Ok(Ok(accepted)) => accepted,
+                Ok(Err(_)) => {
                     self.tunnels
                         .rollback_local_session(key_id, session_token)
                         .await;
-                    anyhow::bail!("tunnel backend readiness timeout");
+                    anyhow::bail!("tunnel agent dropped session");
                 }
-            }
-        }
+                Err(_) => {
+                    self.tunnels
+                        .rollback_local_session(key_id, session_token)
+                        .await;
+                    anyhow::bail!("tunnel agent connect timeout");
+                }
+            },
+        };
 
-        match timeout(Duration::from_secs(10), receiver).await {
-            Ok(Ok(mut accepted)) => {
-                if route.proxied() && accepted.agent_version < tun::V5_VERSION {
-                    let config = self.config_snapshot().await;
-                    let header = backend::proxy_protocol_header(&config, client_addr)?;
-                    accepted.connection.write_all(header).await?;
-                }
-                Ok(accepted.connection)
-            }
-            Ok(Err(_)) => {
-                self.tunnels
-                    .rollback_local_session(key_id, session_token)
-                    .await;
-                anyhow::bail!("tunnel agent dropped session");
-            }
-            Err(_) => {
-                self.tunnels
-                    .rollback_local_session(key_id, session_token)
-                    .await;
-                anyhow::bail!("tunnel agent connect timeout");
-            }
+        if route.proxied() && accepted.agent_version < tun::V5_VERSION {
+            let config = self.config_snapshot().await;
+            let header = backend::proxy_protocol_header(&config, client_addr)?;
+            accepted.connection.write_all(header).await?;
         }
+        Ok(accepted.connection)
     }
 
     async fn handle_tunnel_ingress(
@@ -1501,18 +1542,12 @@ impl Lure {
     }
 
     async fn tunnel_agent_dispatch(&self) -> anyhow::Result<TunnelAgentDispatch> {
-        if let Some(url) = self
-            .config
-            .read()
-            .await
-            .tunnel
-            .tunmaster_url
-            .clone()
-            .filter(|value| !value.trim().is_empty())
-        {
-            return Ok(TunnelAgentDispatch::Tunmaster(url));
+        let config = self.config.read().await;
+        if let Some(url) = configured_tunmaster_url(&config) {
+            return Ok(TunnelAgentDispatch::Tunmaster(url.to_owned()));
         }
-        let master_url = self.config.read().await.tunnel.master_url.clone();
+        let master_url = config.tunnel.master_url.clone();
+        drop(config);
         let Some(master_url) = master_url.filter(|value| !value.trim().is_empty()) else {
             return Ok(TunnelAgentDispatch::LocalAgent);
         };
