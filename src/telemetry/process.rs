@@ -8,6 +8,10 @@ use tokio_metrics::RuntimeMonitor;
 
 use crate::{telemetry::get_meter, utils::spawn_named};
 
+// tokio-metrics 0.4 no longer exposes these unstable RuntimeMetrics fields.
+// Keep the instrument definitions commented out until they are mapped to the
+// fields supported by the version in Cargo.toml.
+/*
 #[cfg(feature = "tokio_unstable")]
 struct UnstableMetrics {
     noop_total: Counter<u64>,
@@ -41,6 +45,7 @@ struct UnstableMetrics {
     busy_ratio: Gauge<f64>,
     mean_polls_per_park: Gauge<f64>,
 }
+*/
 
 pub struct ProcessMetricsService {
     // Stable Runtime Metrics
@@ -74,8 +79,8 @@ pub struct ProcessMetricsService {
     // total_short_delay_duration: Histogram<f64>,
     // total_long_delay_count: Counter<u64>,
     // total_long_delay_duration: Histogram<f64>,
-    #[cfg(feature = "tokio_unstable")]
-    unstable: UnstableMetrics,
+    // #[cfg(feature = "tokio_unstable")]
+    // unstable: UnstableMetrics,
 
     // Internal monitors
     runtime_monitor: RuntimeMonitor,
@@ -94,6 +99,7 @@ impl ProcessMetricsService {
         let meter = get_meter();
         let handle = tokio::runtime::Handle::current();
 
+        /*
         #[cfg(feature = "tokio_unstable")]
         let unstable_metrics = UnstableMetrics {
             // Initialize unstable runtime metrics
@@ -218,6 +224,7 @@ impl ProcessMetricsService {
                 .with_unit("{poll}")
                 .build(),
         };
+        */
 
         Self {
             // Initialize stable runtime metrics
@@ -254,8 +261,8 @@ impl ProcessMetricsService {
                 .with_unit("{task}")
                 .build(),
 
-            #[cfg(feature = "tokio_unstable")]
-            unstable: unstable_metrics,
+            // #[cfg(feature = "tokio_unstable")]
+            // unstable: unstable_metrics,
             // Initialize task metrics
             // instrumented_count: meter.u64_counter("mach_runtime_instrumented_count").with_unit("1").build(),
             // dropped_count: meter.u64_counter("mach_runtime_dropped_count").with_unit("1").build(),
@@ -320,6 +327,7 @@ impl ProcessMetricsService {
             .record(metrics.global_queue_depth as u64, common_labels);
 
         // Update unstable runtime metrics with labels
+        /*
         #[cfg(feature = "tokio_unstable")]
         {
             // Noops metrics
@@ -429,6 +437,7 @@ impl ProcessMetricsService {
                 .mean_polls_per_park
                 .record(metrics.mean_polls_per_park(), common_labels);
         }
+        */
     }
 
     // fn update_task_metrics(&self, metrics: &tokio_metrics::TaskMetrics) {
