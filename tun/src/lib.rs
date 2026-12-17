@@ -27,7 +27,9 @@ pub enum TunnelError {
 /// Fixed protocol magic prefix.
 pub const MAGIC: [u8; 4] = *b"LTUN";
 /// Current tunnel wire protocol version.
-pub const VERSION: u8 = 5;
+pub const VERSION: u8 = 6;
+/// Previous wire format version with status query support.
+pub const V5_VERSION: u8 = 5;
 /// Previous wire format version with inline target + client address support.
 pub const V4_VERSION: u8 = 4;
 /// Previous wire format version with forward intent support.
@@ -45,6 +47,7 @@ pub enum Intent {
     Forward = 3,
     Beacon = 4,
     Query = 5,
+    Control = 6,
 }
 
 impl Intent {
@@ -55,6 +58,7 @@ impl Intent {
             3 => Ok(Self::Forward),
             4 => Ok(Self::Beacon),
             5 => Ok(Self::Query),
+            6 => Ok(Self::Control),
             other => Err(TunnelError::InvalidIntent(other)),
         }
     }
@@ -173,6 +177,7 @@ pub fn decode_agent_hello(buf: &[u8]) -> Result<Option<(AgentHello, usize)>, Tun
 
     let version = buf[4];
     if version != VERSION
+        && version != V5_VERSION
         && version != V4_VERSION
         && version != V3_VERSION
         && version != LEGACY_VERSION
@@ -193,7 +198,10 @@ pub fn decode_agent_hello(buf: &[u8]) -> Result<Option<(AgentHello, usize)>, Tun
     if version < V4_VERSION && matches!(intent, Intent::Beacon) {
         return Err(TunnelError::UnsupportedVersion(version));
     }
-    if version < VERSION && matches!(intent, Intent::Query) {
+    if version < V5_VERSION && matches!(intent, Intent::Query) {
+        return Err(TunnelError::UnsupportedVersion(version));
+    }
+    if version < VERSION && matches!(intent, Intent::Control) {
         return Err(TunnelError::UnsupportedVersion(version));
     }
 
@@ -209,7 +217,7 @@ pub fn decode_agent_hello(buf: &[u8]) -> Result<Option<(AgentHello, usize)>, Tun
 
     let mut consumed = 54;
     let (session, forward, query) = match intent {
-        Intent::Listen => (None, None, None),
+        Intent::Listen | Intent::Control => (None, None, None),
         Intent::Connect => {
             if buf.len() < consumed + 32 {
                 return Ok(None);
@@ -296,7 +304,10 @@ pub fn decode_agent_hello(buf: &[u8]) -> Result<Option<(AgentHello, usize)>, Tun
 
 /// Encodes `AgentHello` into output buffer.
 pub fn encode_agent_hello(hello: &AgentHello, out: &mut Vec<u8>) -> Result<(), TunnelError> {
-    if hello.version < VERSION && matches!(hello.intent, Intent::Query) {
+    if hello.version < V5_VERSION && matches!(hello.intent, Intent::Query) {
+        return Err(TunnelError::UnsupportedVersion(hello.version));
+    }
+    if hello.version < VERSION && matches!(hello.intent, Intent::Control) {
         return Err(TunnelError::UnsupportedVersion(hello.version));
     }
 
@@ -307,7 +318,7 @@ pub fn encode_agent_hello(hello: &AgentHello, out: &mut Vec<u8>) -> Result<(), T
                 return Err(TunnelError::InvalidIntent(hello.intent as u8));
             }
         }
-        Intent::Listen => {
+        Intent::Listen | Intent::Control => {
             if hello.session.is_some() || hello.forward.is_some() || hello.query.is_some() {
                 return Err(TunnelError::InvalidIntent(hello.intent as u8));
             }
@@ -336,7 +347,7 @@ pub fn encode_agent_hello(hello: &AgentHello, out: &mut Vec<u8>) -> Result<(), T
     out.extend_from_slice(&hello.timestamp.to_be_bytes());
     out.extend_from_slice(&hello.hmac);
     match hello.intent {
-        Intent::Listen => {}
+        Intent::Listen | Intent::Control => {}
         Intent::Connect => {
             out.extend_from_slice(&hello.session.expect("validated above"));
         }

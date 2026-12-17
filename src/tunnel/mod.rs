@@ -175,11 +175,12 @@ pub enum TunnelAgentMode {
     Slave,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 /// Where tunnel offer should be dispatched.
 pub enum TunnelAgentDispatch {
     LocalAgent,
     Master(SocketAddr),
+    Tunmaster(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,6 +223,9 @@ pub struct TunnelRegistry {
     pending: RwLock<HashMap<SessionToken, PendingSession>>,
     /// Pending query responses
     pending_query: RwLock<HashMap<SessionToken, oneshot::Sender<TunnelStatusResponse>>>,
+    control_agents: RwLock<HashMap<TokenKeyId, mpsc::Sender<serde_json::Value>>>,
+    control_queries: RwLock<HashMap<SessionToken, oneshot::Sender<anyhow::Result<String>>>>,
+    control_ready: RwLock<HashMap<SessionToken, oneshot::Sender<anyhow::Result<()>>>>,
     /// Expired sessions counter
     expired_sessions: std::sync::atomic::AtomicU64,
     /// Cached endpoint list from bootstrap poller
@@ -276,6 +280,9 @@ impl Default for TunnelRegistry {
             agents: RwLock::new(HashMap::new()),
             pending: RwLock::new(HashMap::new()),
             pending_query: RwLock::new(HashMap::new()),
+            control_agents: RwLock::new(HashMap::new()),
+            control_queries: RwLock::new(HashMap::new()),
+            control_ready: RwLock::new(HashMap::new()),
             expired_sessions: std::sync::atomic::AtomicU64::new(0),
             agent_gen: std::sync::atomic::AtomicU64::new(1),
             endpoint_cache: tokio::sync::RwLock::new(Vec::new()),
@@ -287,6 +294,39 @@ impl TunnelAgentController {
     #[must_use]
     pub fn new(registry: Arc<TunnelRegistry>) -> Self {
         Self { registry }
+    }
+
+    async fn forward_request_to_tunmaster(
+        &self,
+        request: &MasterForwardTunnelRequest,
+        base_url: &str,
+    ) -> anyhow::Result<()> {
+        let token = std::env::var("TUNMASTER_API_TOKEN")
+            .context("TUNMASTER_API_TOKEN is required for Tunmaster offers")?;
+        let url = format!("{}/v1/offers", base_url.trim_end_matches('/'));
+        let offer = serde_json::json!({
+            "id": hex::encode(request.session.0),
+            "key_id": hex::encode(request.tunnel_id.0),
+            "edge": request.tunnel_agent_request.from.to_string(),
+            "target": request.tunnel_agent_request.to.to_string(),
+            "client_addr": request.client_addr.map(|addr| addr.to_string()),
+            "expires_at": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64 + 10_000,
+        });
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(3))
+            .build()?;
+        let response = client
+            .post(url)
+            .bearer_auth(token)
+            .json(&offer)
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            anyhow::bail!("Tunmaster rejected offer with {}", response.status());
+        }
+        Ok(())
     }
 
     pub async fn dispatch_router_request(
@@ -324,6 +364,9 @@ impl TunnelAgentController {
                     master_addr,
                 )
                 .await
+            }
+            TunnelAgentDispatch::Tunmaster(url) => {
+                self.forward_request_to_tunmaster(&request, &url).await
             }
         };
 

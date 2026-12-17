@@ -12,6 +12,7 @@ use net::mc::{
     HandshakeC2s, HandshakeNextState, PacketDecode, PacketDecoder, StatusRequestC2s,
     StatusResponseS2c, encode_packet,
 };
+use serde::Deserialize;
 
 use super::config::{MiniTunConfig, TunConfig, ensure_parent_dir, load_config, resolve_endpoint};
 use crate::{AgentHello, Intent, ServerMsg};
@@ -71,7 +72,7 @@ async fn send_health_beacon(ingress: SocketAddr, config: &TunConfig) -> anyhow::
     send_agent_hello(
         &mut beacon,
         AgentHello {
-            version: crate::VERSION,
+            version: crate::V5_VERSION,
             intent: Intent::Beacon,
             key_id: config.key_id,
             timestamp,
@@ -142,6 +143,8 @@ fn tune_socket(conn: &net::sock::LureConnection) {
 struct SharedState {
     config: Arc<tokio::sync::RwLock<MiniTunConfig>>,
     session_slots: Arc<tokio::sync::Semaphore>,
+    control_tx:
+        tokio::sync::RwLock<HashMap<([u8; 8], SocketAddr), tokio::sync::mpsc::Sender<String>>>,
 }
 
 const MAX_CONCURRENT_TUNNEL_SESSIONS: usize = 1000;
@@ -149,6 +152,392 @@ const INITIAL_RECONNECT_BACKOFF: std::time::Duration = std::time::Duration::from
 const HEALTH_BEACON_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
 const HEALTH_BEACON_WARN_EVERY: u8 = 3;
 const HEALTH_BEACON_RECONNECT_AFTER: u8 = 2;
+
+#[derive(Deserialize)]
+struct TunmasterOffer {
+    id: String,
+    key_id: String,
+    edge: SocketAddr,
+    target: SocketAddr,
+    client_addr: Option<SocketAddr>,
+    expires_at: u64,
+}
+
+fn unix_millis() -> anyhow::Result<u64> {
+    Ok(u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis(),
+    )?)
+}
+
+async fn consume_offer(
+    offer: TunmasterOffer,
+    config: &TunConfig,
+    shared: &Arc<SharedState>,
+    seen: &mut HashMap<String, u64>,
+) -> anyhow::Result<()> {
+    let now = unix_millis()?;
+    if offer.key_id != config.label || offer.expires_at <= now {
+        return Ok(());
+    }
+    if offer.expires_at > now.saturating_add(30_000) {
+        return Ok(());
+    }
+    let mut known_edge = false;
+    for endpoint in &config.endpoints {
+        if resolve_endpoint(endpoint)
+            .await
+            .is_ok_and(|addr| addr == offer.edge)
+        {
+            known_edge = true;
+            break;
+        }
+    }
+    if !known_edge {
+        anyhow::bail!("offer refers to an unconfigured Mach edge");
+    }
+    let bytes = hex::decode(&offer.id)?;
+    let session: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid offer id"))?;
+    if seen
+        .get(&offer.id)
+        .is_some_and(|expires_at| *expires_at > now)
+    {
+        return Ok(());
+    }
+    if seen.len() >= 10_000 {
+        seen.retain(|_, expires_at| *expires_at > now);
+        if seen.len() >= 10_000 {
+            anyhow::bail!("too many outstanding Tunmaster offer IDs");
+        }
+    }
+    seen.insert(offer.id.clone(), offer.expires_at);
+    let config = config.clone();
+    let shared = Arc::clone(shared);
+    let task = async move {
+        if let Err(err) = handle_session(
+            shared,
+            offer.edge,
+            config,
+            session,
+            offer.client_addr,
+            Some(offer.target),
+        )
+        .await
+        {
+            error!("tunmaster session failed: {err}");
+        }
+    };
+    match net::sock::backend_kind() {
+        net::sock::BackendKind::Tokio | net::sock::BackendKind::Epoll => {
+            tokio::task::spawn_local(task);
+        }
+        net::sock::BackendKind::Uring => {
+            net::sock::uring::spawn(task);
+        }
+    }
+    Ok(())
+}
+
+async fn listen_tunmaster_once(
+    url: &str,
+    config: &TunConfig,
+    shared: &Arc<SharedState>,
+    seen: &mut HashMap<String, u64>,
+) -> anyhow::Result<()> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .build()?;
+    let url = format!("{}/v1/offers", url.trim_end_matches('/'));
+    let credential = format!("{}:{}", config.label, hex::encode(config.secret));
+    let mut response = client
+        .get(url)
+        .bearer_auth(credential)
+        .send()
+        .await?
+        .error_for_status()?;
+    let mut pending = Vec::new();
+    let mut event_offer = false;
+    let mut event_data: Option<String> = None;
+    while let Some(chunk) = response.chunk().await? {
+        pending.extend_from_slice(&chunk);
+        if pending.len() > 64 * 1024 {
+            anyhow::bail!("tunmaster SSE event exceeded 64 KiB");
+        }
+        while let Some(index) = pending.iter().position(|byte| *byte == b'\n') {
+            let mut line: Vec<u8> = pending.drain(..=index).collect();
+            line.pop();
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            if line.is_empty() {
+                if event_offer {
+                    if let Some(data) = event_data.take() {
+                        let offer: TunmasterOffer = serde_json::from_str(&data)?;
+                        consume_offer(offer, config, shared, seen).await?;
+                    }
+                }
+                event_offer = false;
+                event_data = None;
+                continue;
+            }
+            if line == b"event: offer" {
+                event_offer = true;
+            } else if let Some(value) = line.strip_prefix(b"data: ") {
+                event_data = Some(String::from_utf8(value.to_vec())?);
+            }
+        }
+    }
+    anyhow::bail!("tunmaster SSE stream closed")
+}
+
+async fn report_backend(
+    shared: &SharedState,
+    config: &TunConfig,
+    edge: SocketAddr,
+    session: [u8; 32],
+    ok: bool,
+    error: Option<&str>,
+) {
+    let sender = shared
+        .control_tx
+        .read()
+        .await
+        .get(&(config.key_id, edge))
+        .cloned();
+    if let Some(sender) = sender {
+        let report = serde_json::json!({
+            "kind": "backend_ready", "id": hex::encode(session), "ok": ok, "error": error
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(1), sender.send(report.to_string())).await;
+    }
+}
+
+async fn query_status(
+    shared: &SharedState,
+    target: SocketAddr,
+    protocol_version: i32,
+    host: &str,
+    port: u16,
+    client_addr: Option<SocketAddr>,
+    proxy_protocol: bool,
+) -> anyhow::Result<String> {
+    if shared.config.read().await.strict {
+        let target_str = target.to_string();
+        let cfg = shared.config.read().await;
+        if !cfg.map.values().any(|value| value == &target_str) {
+            anyhow::bail!("strict mode rejected status target");
+        }
+    }
+    let mut conn = net::sock::LureConnection::connect(target).await?;
+    if proxy_protocol {
+        let client_addr = client_addr.context("missing client address for PROXY header")?;
+        let header = build_proxy_protocol_v2_header(client_addr, target)?;
+        conn.write_all(header).await?;
+    }
+    let handshake = HandshakeC2s {
+        protocol_version: net::mc::VarInt(protocol_version),
+        server_address: net::mc::BoundedStr(host),
+        server_port: net::mc::BEu16(port),
+        next_state: HandshakeNextState::Status,
+    };
+    let mut bytes = Vec::new();
+    encode_packet(&mut bytes, &handshake)?;
+    encode_packet(&mut bytes, &StatusRequestC2s)?;
+    conn.write_all(bytes).await?;
+    let mut decoder = PacketDecoder::new();
+    let mut buffer = vec![0; 4096];
+    loop {
+        let (size, next) = conn.read_chunk(buffer).await?;
+        buffer = next;
+        if size == 0 {
+            anyhow::bail!("backend closed before status response");
+        }
+        decoder.queue_slice(&buffer[..size]);
+        if let Some(packet) = decoder.try_next_packet()? {
+            if packet.id != StatusResponseS2c::ID {
+                anyhow::bail!("unexpected backend status packet");
+            }
+            let mut body = packet.body.as_slice();
+            return Ok(StatusResponseS2c::decode_body(&mut body)?.json.0.to_owned());
+        }
+    }
+}
+
+async fn control_once(
+    edge: SocketAddr,
+    config: &TunConfig,
+    shared: &Arc<SharedState>,
+) -> anyhow::Result<()> {
+    let mut conn = crate::connect_agent(edge).await?;
+    tune_socket(&conn);
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let hmac = crate::compute_agent_hmac(
+        &config.secret,
+        &config.key_id,
+        timestamp,
+        Intent::Control,
+        None,
+        None,
+        0,
+        None,
+    );
+    send_agent_hello(
+        &mut conn,
+        AgentHello {
+            version: crate::VERSION,
+            intent: Intent::Control,
+            key_id: config.key_id,
+            timestamp,
+            hmac,
+            session: None,
+            forward: None,
+            query: None,
+        },
+    )
+    .await?;
+    let mut hello_buf = Vec::new();
+    let mut read_buf = vec![0; 1024];
+    match tokio::time::timeout(
+        Duration::from_secs(5),
+        read_server_msg(&mut conn, &mut hello_buf, &mut read_buf),
+    )
+    .await??
+    {
+        ServerMsg::ForwardAck(token) if token == hmac => {}
+        _ => anyhow::bail!("unexpected edge control registration ack"),
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(256);
+    shared
+        .control_tx
+        .write()
+        .await
+        .insert((config.key_id, edge), tx.clone());
+    let result = async {
+        let mut pending = hello_buf;
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
+        loop {
+            while let Some(index) = pending.iter().position(|byte| *byte == b'\n') {
+                let mut line: Vec<u8> = pending.drain(..=index).collect();
+                line.pop();
+                if line.last() == Some(&b'\r') { line.pop(); }
+                if line.is_empty() { continue; }
+                let request: serde_json::Value = serde_json::from_slice(&line)?;
+                if request["kind"] != "status" { continue; }
+                let id = request["id"].as_str().context("status id missing")?.to_string();
+                let host = request["host"].as_str().context("status host missing")?.to_string();
+                let target: SocketAddr = request["target"].as_str().context("status target missing")?.parse()?;
+                let port = u16::try_from(request["port"].as_u64().context("status port missing")?)?;
+                let protocol_version = i32::try_from(request["protocol_version"].as_i64().context("status protocol missing")?)?;
+                let client_addr = request["client_addr"].as_str().map(str::parse).transpose()?;
+                let proxy_protocol = request["proxy_protocol"].as_bool().unwrap_or(false);
+                let tx = tx.clone();
+                let shared = Arc::clone(shared);
+                let task = async move {
+                    let permit = shared.session_slots.clone().try_acquire_owned();
+                    if permit.is_err() {
+                        let response = serde_json::json!({"kind":"status_result","id":id,"ok":false,"error":"agent session limit exceeded"});
+                        let _ = tokio::time::timeout(Duration::from_secs(1), tx.send(response.to_string())).await;
+                        return;
+                    }
+                    let _permit = permit.unwrap();
+                    let result = tokio::time::timeout(
+                        Duration::from_secs(8),
+                        query_status(&shared, target, protocol_version, &host, port, client_addr, proxy_protocol),
+                    ).await;
+                    let response = match result {
+                        Ok(Ok(json)) => serde_json::json!({"kind":"status_result","id":id,"ok":true,"json":json}),
+                        Ok(Err(err)) => serde_json::json!({"kind":"status_result","id":id,"ok":false,"error":err.to_string()}),
+                        Err(_) => serde_json::json!({"kind":"status_result","id":id,"ok":false,"error":"backend status timeout"}),
+                    };
+                    let _ = tokio::time::timeout(Duration::from_secs(1), tx.send(response.to_string())).await;
+                };
+                match net::sock::backend_kind() {
+                    net::sock::BackendKind::Tokio | net::sock::BackendKind::Epoll => { tokio::task::spawn_local(task); }
+                    net::sock::BackendKind::Uring => { net::sock::uring::spawn(task); }
+                }
+            }
+            if pending.len() > 64 * 1024 { anyhow::bail!("edge control frame exceeded 64 KiB"); }
+            let read = conn.read_chunk(vec![0; 4096]);
+            tokio::select! {
+                message = rx.recv() => {
+                    let Some(message) = message else { anyhow::bail!("control sender closed"); };
+                    conn.write_all(format!("{message}\n").into_bytes()).await?;
+                }
+                incoming = read => {
+                    let (size, buffer) = incoming?;
+                    if size == 0 { anyhow::bail!("edge closed control connection"); }
+                    pending.extend_from_slice(&buffer[..size]);
+                }
+                _ = heartbeat.tick() => {
+                    conn.write_all(b"{\"kind\":\"heartbeat\"}\n".to_vec()).await?;
+                }
+            }
+        }
+    }.await;
+    shared
+        .control_tx
+        .write()
+        .await
+        .remove(&(config.key_id, edge));
+    result
+}
+
+async fn run_tunmaster(url: String, config: TunConfig, shared: Arc<SharedState>) {
+    struct ControlTasks(Vec<tokio::task::JoinHandle<()>>);
+    impl Drop for ControlTasks {
+        fn drop(&mut self) {
+            for task in &self.0 {
+                task.abort();
+            }
+        }
+    }
+    let mut control_tasks = ControlTasks(Vec::new());
+    for endpoint in &config.endpoints {
+        let endpoint = endpoint.clone();
+        let config = config.clone();
+        let shared = Arc::clone(&shared);
+        let task = async move {
+            let mut delay = INITIAL_RECONNECT_BACKOFF;
+            loop {
+                match resolve_endpoint(&endpoint).await {
+                    Ok(edge) => {
+                        if let Err(err) = control_once(edge, &config, &shared).await {
+                            warn!("edge control disconnected: edge={edge} err={err}");
+                        }
+                    }
+                    Err(err) => warn!("cannot resolve control edge {endpoint}: {err}"),
+                }
+                tokio::time::sleep(delay).await;
+                delay = next_reconnect_delay(delay, Duration::from_secs(5));
+            }
+        };
+        match net::sock::backend_kind() {
+            net::sock::BackendKind::Tokio | net::sock::BackendKind::Epoll => {
+                control_tasks.0.push(tokio::task::spawn_local(task));
+            }
+            net::sock::BackendKind::Uring => {
+                control_tasks.0.push(net::sock::uring::spawn(task));
+            }
+        }
+    }
+    let mut seen = HashMap::new();
+    let mut delay = INITIAL_RECONNECT_BACKOFF;
+    loop {
+        if let Err(err) = listen_tunmaster_once(&url, &config, &shared, &mut seen).await {
+            warn!(
+                "tunmaster subscription disconnected for {}: {err}",
+                config.label
+            );
+        }
+        tokio::time::sleep(delay).await;
+        delay = next_reconnect_delay(delay, Duration::from_secs(5));
+    }
+}
 
 fn initial_reconnect_delay(max_delay: std::time::Duration) -> std::time::Duration {
     INITIAL_RECONNECT_BACKOFF.min(max_delay)
@@ -211,7 +600,7 @@ async fn handle_session(
         }
     };
     let connect_version = if target_override.is_some() {
-        crate::VERSION
+        crate::V5_VERSION
     } else {
         crate::V3_VERSION
     };
@@ -277,6 +666,15 @@ async fn handle_session(
                     "strict mode: rejected target {target} for key_id={} session={session_prefix}",
                     config.label
                 );
+                report_backend(
+                    &shared,
+                    &config,
+                    ingress,
+                    session,
+                    false,
+                    Some("strict mode rejected target"),
+                )
+                .await;
                 return Ok(());
             }
         }
@@ -286,7 +684,38 @@ async fn handle_session(
         "tunnel target received: key_id={} session={session_prefix} target={target}",
         config.label
     );
-    let mut target_conn = net::sock::LureConnection::connect(target).await?;
+    let mut target_conn = match tokio::time::timeout(
+        Duration::from_secs(8),
+        net::sock::LureConnection::connect(target),
+    )
+    .await
+    {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(err)) => {
+            report_backend(
+                &shared,
+                &config,
+                ingress,
+                session,
+                false,
+                Some(&err.to_string()),
+            )
+            .await;
+            return Err(err.into());
+        }
+        Err(_) => {
+            report_backend(
+                &shared,
+                &config,
+                ingress,
+                session,
+                false,
+                Some("backend connect timeout"),
+            )
+            .await;
+            anyhow::bail!("backend connect timeout");
+        }
+    };
     tune_socket(&target_conn);
     debug!(
         "backend connected: session={session_prefix} local={:?} peer={:?}",
@@ -295,14 +724,31 @@ async fn handle_session(
     );
     // v4 request includes client_addr only when Lure wants early PP authoring.
     if let Some(caddr) = client_addr {
-        let pp =
-            build_proxy_protocol_v2_header(caddr, target).context("failed to build PPv2 header")?;
-        target_conn
-            .write_all(pp)
-            .await
-            .context("failed to send PPv2 header to backend")?;
+        let result: anyhow::Result<()> = async {
+            let pp = build_proxy_protocol_v2_header(caddr, target)
+                .context("failed to build PPv2 header")?;
+            target_conn
+                .write_all(pp)
+                .await
+                .context("failed to send PPv2 header to backend")?;
+            Ok(())
+        }
+        .await;
+        if let Err(err) = result {
+            report_backend(
+                &shared,
+                &config,
+                ingress,
+                session,
+                false,
+                Some(&err.to_string()),
+            )
+            .await;
+            return Err(err);
+        }
         debug!("PPv2 sent: session={session_prefix} client_addr={caddr}");
     }
+    report_backend(&shared, &config, ingress, session, true, None).await;
     if !buf.is_empty() {
         debug!(
             "forwarding buffered tunneled bytes: session={session_prefix} bytes={}",
@@ -407,7 +853,7 @@ async fn handle_query_inner(
             send_agent_hello(
                 &mut agent_conn,
                 AgentHello {
-                    version: crate::VERSION,
+                    version: crate::V5_VERSION,
                     intent: Intent::Query,
                     key_id: config.key_id,
                     timestamp,
@@ -458,7 +904,7 @@ async fn listen_once(
     send_agent_hello(
         &mut listener,
         AgentHello {
-            version: crate::VERSION,
+            version: crate::V5_VERSION,
             intent: Intent::Listen,
             key_id: config.key_id,
             timestamp,
@@ -473,7 +919,7 @@ async fn listen_once(
     info!(
         "sent listen hello: key_id={} wire_version={}",
         config.label,
-        crate::VERSION
+        crate::V5_VERSION
     );
 
     let mut buf = Vec::new();
@@ -639,6 +1085,12 @@ async fn listen_once(
 }
 
 async fn run(config: TunConfig, shared: Arc<SharedState>) {
+    if let Ok(url) = std::env::var("TUNMASTER_URL") {
+        if !url.trim().is_empty() {
+            run_tunmaster(url, config, shared).await;
+            return;
+        }
+    }
     let mut delay = {
         let cfg = shared.config.read().await;
         initial_reconnect_delay(cfg.reconnect.as_duration())
@@ -827,6 +1279,7 @@ pub(super) async fn run_orchestrator(
     let shared = Arc::new(SharedState {
         config: Arc::clone(&shared_config),
         session_slots,
+        control_tx: tokio::sync::RwLock::new(HashMap::new()),
     });
 
     let mut task_map: HashMap<[u8; 8], tokio::task::JoinHandle<()>> = HashMap::new();

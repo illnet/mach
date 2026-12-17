@@ -1,6 +1,149 @@
 use super::*;
 
 impl TunnelRegistry {
+    pub async fn register_control(
+        self: &Arc<Self>,
+        key_id: TokenKeyId,
+        timestamp: u64,
+        hmac: [u8; 32],
+        mut connection: LureConnection,
+    ) -> anyhow::Result<()> {
+        self.validate_hmac(
+            &key_id,
+            timestamp,
+            tun::Intent::Control,
+            None,
+            None,
+            0,
+            None,
+            &hmac,
+        )
+        .await?;
+        let mut ack = Vec::new();
+        tun::encode_server_msg(&tun::ServerMsg::ForwardAck(hmac), &mut ack);
+        connection.write_all(ack).await?;
+        let (tx, mut rx) = mpsc::channel::<serde_json::Value>(64);
+        if let Some(previous) = self.control_agents.write().await.insert(key_id, tx.clone()) {
+            let _ = previous.try_send(serde_json::json!({"kind": "close"}));
+        }
+        let registry = Arc::clone(self);
+        spawn_named("tunnel-edge-control", async move {
+            let mut buffer = Vec::new();
+            let mut read_buffer = vec![0; 4096];
+            loop {
+                tokio::select! {
+                    command = rx.recv() => {
+                        let Some(command) = command else { break };
+                        if command["kind"] == "close" { break }
+                        let mut line = command.to_string().into_bytes();
+                        line.push(b'\n');
+                        if connection.write_all(line).await.is_err() { break }
+                    }
+                    result = connection.read_chunk(std::mem::take(&mut read_buffer)) => {
+                        let Ok((count, next)) = result else { break };
+                        read_buffer = next;
+                        if count == 0 { break }
+                        buffer.extend_from_slice(&read_buffer[..count]);
+                        if buffer.len() > 128 * 1024 { break }
+                        while let Some(end) = buffer.iter().position(|byte| *byte == b'\n') {
+                            let line: Vec<u8> = buffer.drain(..=end).collect();
+                            let Ok(message) = serde_json::from_slice::<serde_json::Value>(&line) else { continue };
+                            if message["kind"] == "status_result" {
+                                if let Some(id) = message["id"].as_str()
+                                    && let Ok(bytes) = hex::decode(id)
+                                    && let Ok(session) = <[u8; 32]>::try_from(bytes.as_slice())
+                                {
+                                    if let Some(reply) = registry.control_queries.write().await.remove(&SessionToken(session)) {
+                                        let answer = if message["ok"] == true {
+                                            message["json"].as_str().map(str::to_owned).ok_or_else(|| anyhow::anyhow!("missing status JSON"))
+                                        } else {
+                                            Err(anyhow::anyhow!("{}", message["error"].as_str().unwrap_or("backend status failed")))
+                                        };
+                                        let _ = reply.send(answer);
+                                    }
+                                }
+                            } else if message["kind"] == "backend_ready" {
+                                if let Some(id) = message["id"].as_str()
+                                    && let Ok(bytes) = hex::decode(id)
+                                    && let Ok(session) = <[u8; 32]>::try_from(bytes.as_slice())
+                                    && let Some(reply) = registry.control_ready.write().await.remove(&SessionToken(session))
+                                {
+                                    let answer = if message["ok"] == true { Ok(()) } else {
+                                        Err(anyhow::anyhow!("{}", message["error"].as_str().unwrap_or("backend connection failed")))
+                                    };
+                                    let _ = reply.send(answer);
+                                }
+                            }
+                        }
+                    }
+                }
+                if read_buffer.is_empty() {
+                    read_buffer.resize(4096, 0);
+                }
+            }
+            let mut controls = registry.control_agents.write().await;
+            if controls
+                .get(&key_id)
+                .is_some_and(|active| active.same_channel(&tx))
+            {
+                controls.remove(&key_id);
+            }
+        })?;
+        Ok(())
+    }
+
+    pub async fn request_control_status(
+        &self,
+        key_id: TokenKeyId,
+        session: SessionToken,
+        request: serde_json::Value,
+    ) -> anyhow::Result<String> {
+        let sender = self
+            .control_agents
+            .read()
+            .await
+            .get(&key_id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("no edge control connection"))?;
+        let (tx, rx) = oneshot::channel();
+        self.control_queries.write().await.insert(session, tx);
+        if sender.send(request).await.is_err() {
+            self.control_queries.write().await.remove(&session);
+            anyhow::bail!("edge control connection closed");
+        }
+        let result = timeout(Duration::from_secs(8), rx).await;
+        self.control_queries.write().await.remove(&session);
+        result.map_err(|_| anyhow::anyhow!("edge status timeout"))??
+    }
+
+    pub async fn authorize_route_key(
+        &self,
+        key_id: TokenKeyId,
+        auth_mode: &AuthMode,
+    ) -> anyhow::Result<()> {
+        if !self.tokens.read().await.contains_key(&key_id) {
+            anyhow::bail!("tunnel token not registered for key_id");
+        }
+        match auth_mode {
+            AuthMode::Public => anyhow::bail!("public routes require different handling"),
+            AuthMode::Protected => Ok(()),
+            AuthMode::Restricted { allowed_tokens } if allowed_tokens.contains(&key_id.0) => Ok(()),
+            AuthMode::Restricted { .. } => anyhow::bail!("key_id not authorized for this route"),
+        }
+    }
+
+    pub async fn prepare_control_ready(
+        &self,
+        session: SessionToken,
+    ) -> oneshot::Receiver<anyhow::Result<()>> {
+        let (tx, rx) = oneshot::channel();
+        self.control_ready.write().await.insert(session, tx);
+        rx
+    }
+
+    pub async fn clear_control_ready(&self, session: SessionToken) {
+        self.control_ready.write().await.remove(&session);
+    }
     /// Load tokens from configuration
     pub async fn load_tokens(&self, config: &crate::config::TunnelConfig) -> anyhow::Result<()> {
         let mut tokens = self.tokens.write().await;
@@ -180,7 +323,7 @@ impl TunnelRegistry {
             .agent_gen
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        if agent_version >= tun::VERSION {
+        if agent_version >= tun::V5_VERSION {
             let _ = tx.try_send(TunnelCommand::Affirmation([0u8; 32]));
         }
 
@@ -199,12 +342,12 @@ impl TunnelRegistry {
             loop {
                 let maybe_cmd = tokio::select! {
                     cmd = rx.recv() => cmd,
-                    _ = keepalive_interval.tick(), if agent_version >= tun::VERSION => {
+                    _ = keepalive_interval.tick(), if agent_version >= tun::V5_VERSION => {
                         Some(TunnelCommand::Affirmation([0u8; 32]))
                     }
                 };
                 let Some(cmd) = maybe_cmd else {
-                    if agent_version >= tun::VERSION {
+                    if agent_version >= tun::V5_VERSION {
                         let mut buf = Vec::new();
                         tun::encode_server_msg(&tun::ServerMsg::ForwardAck([0u8; 32]), &mut buf);
                         let _ = connection.write_all(buf).await;
@@ -548,7 +691,7 @@ impl TunnelRegistry {
 
         LureLogger::tunnel_session_accepted(&key_id_prefix(&key_id.0), &pending.target);
 
-        if agent_version < tun::VERSION {
+        if agent_version < tun::V4_VERSION {
             // v3 / legacy: send TargetAddr so agent knows where to connect
             let mut buf = Vec::new();
             tun::encode_server_msg(&tun::ServerMsg::TargetAddr(pending.target), &mut buf);
@@ -731,6 +874,15 @@ impl TunnelRegistry {
 
     pub(crate) async fn cleanup_expired_sessions(&self) {
         const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
+
+        self.control_queries
+            .write()
+            .await
+            .retain(|_, reply| !reply.is_closed());
+        self.control_ready
+            .write()
+            .await
+            .retain(|_, reply| !reply.is_closed());
 
         let now = Instant::now();
         let expired: Vec<_> = {

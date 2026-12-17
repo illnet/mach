@@ -184,6 +184,9 @@ pub struct TunnelConfig {
     /// Optional master Lure endpoint for slave forwarded-request flow.
     #[serde(default)]
     pub master_url: Option<String>,
+    /// HTTP base URL of the standalone Tunmaster offer relay.
+    #[serde(default)]
+    pub tunmaster_url: Option<String>,
     #[serde(default)]
     pub endpoints: Vec<EndpointInfo>,
 }

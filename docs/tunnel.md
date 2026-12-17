@@ -1,5 +1,16 @@
 # TCP Tunnel (Beta)
 
+## Tunmaster offer relay
+
+Tunmaster is a separate HTTP service for tunnel offers. Luru remains the source of tunnel keys.
+Configure the three processes with matching values:
+
+- Luru serves `GET /api/internal/tunmaster/config` on its Lure API port. Set `LURU_TUNMASTER_TOKEN` on Luru and Tunmaster. Set `LURU_TUNMASTER_CONFIG_URL` on Tunmaster to the full URL of that endpoint.
+- Start Tunmaster from `Luru/` with `bun run tunmaster`. Set `TUNMASTER_API_TOKEN` on Tunmaster and every Mach edge. Set `TUNMASTER_HOST` and `TUNMASTER_PORT` for its listener.
+- Set `tunnel.tunmaster_url` in each Mach edge's `settings.toml` to the Tunmaster HTTP base URL. Set `TUNMASTER_URL` on minitun to that same base URL. Each minitun `endpoints` entry identifies a Mach edge to keep a direct control connection to.
+
+Tunmaster accepts authenticated `POST /v1/offers` requests from Mach and sends each offer to the matching minitun through `GET /v1/offers` as SSE. Minitun sends status replies and backend readiness directly to the accepting edge. Gameplay still uses a separate TCP callback. The edge's `advertised_addr` must be reachable from minitun. Luru can read agent presence from Tunmaster when `TUNMASTER_URL` and `TUNMASTER_API_TOKEN` are set on Luru.
+
 This document describes the pure-TCP tunnel agent flow and the slave-to-master forwarded-request extension for distributed Mach deployments.
 
 ## Purpose

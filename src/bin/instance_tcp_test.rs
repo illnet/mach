@@ -226,6 +226,7 @@ async fn run_suite(cfg: SuiteConfig) -> anyhow::Result<()> {
             }],
             bootstrap_url: None,
             master_url: None,
+            tunmaster_url: None,
             endpoints: Vec::new(),
         };
         tunnel_config.route[0].flags = Some(RouteFlagsConfig {
