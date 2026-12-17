@@ -1,5 +1,16 @@
 # TCP Tunnel (Beta)
 
+## Tunmaster SSE wake-up dispatch
+
+Tunmaster is a separate HTTP/SSE service that acts as an alternative wake-up dispatch for tunnel offers. Luru remains the source of tunnel keys, and Mach continues to host the binary LTUN v5 protocol for ping status (`QueryRequestV5` / `Intent::Query`) and session callbacks (`Intent::Connect`).
+Configure the three processes with matching values:
+
+- Luru serves `GET /api/internal/tunmaster/config` on its Lure API port. Set `LURU_TUNMASTER_TOKEN` on Luru and Tunmaster. Set `LURU_TUNMASTER_CONFIG_URL` on Tunmaster to the full URL of that endpoint.
+- Start Tunmaster from `Luru/` with `bun run tunmaster`. Set `TUNMASTER_API_TOKEN` on Tunmaster and every Mach edge. Set `TUNMASTER_HOST` and `TUNMASTER_PORT` for its listener.
+- Set `tunnel.tunmaster_url` in each Mach edge's `settings.toml` to the Tunmaster HTTP base URL, and optionally `tunnel.idle_timeout_secs` (default `3600`, `0` to disable) for closing idle `Intent::Listen` connections. Set `TUNMASTER_URL` on minitun to that same base URL, with `endpoints` listing allowed Mach edge addresses in `host:port` form matching each edge's `advertised_addr` IP and port exactly.
+
+On a connection event, Mach dispatches the binary offer and sends `POST /v1/offers` concurrently. Each SSE event carries only `{ tunnelIp, token }`, with the edge socket address and session ID. When minitun receives the event, it ensures a binary `Intent::Listen` connection exists to that edge. Mach delivers the binary offer immediately if a listener is registered, or waits up to ten seconds for a listener to register and take it. The binary offer carries the target and client metadata. The Tunmaster POST has a three-second deadline. On-demand listeners close after idle and wait for the next wake-up. Direct-to-edge minitun agents without `TUNMASTER_URL` continue to work, though Mach's default 3600-second `idle_timeout_secs` also closes idle direct-agent listeners (causing minitun to reconnect after its reconnect delay and briefly interrupting the listener); set `tunnel.idle_timeout_secs = 0` to disable the edge-side idle timeout. The edge's `advertised_addr` must be reachable from minitun. Luru can read agent presence from Tunmaster when `TUNMASTER_URL` and `TUNMASTER_API_TOKEN` are set on Luru.
+
 This document describes the pure-TCP tunnel agent flow and the slave-to-master forwarded-request extension for distributed Mach deployments.
 
 ## Purpose

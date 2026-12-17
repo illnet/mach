@@ -12,8 +12,12 @@ use net::mc::{
     HandshakeC2s, HandshakeNextState, PacketDecode, PacketDecoder, StatusRequestC2s,
     StatusResponseS2c, encode_packet,
 };
+use serde::Deserialize;
 
-use super::config::{MiniTunConfig, TunConfig, ensure_parent_dir, load_config, resolve_endpoint};
+use super::config::{
+    MiniTunConfig, TunConfig, ensure_parent_dir, load_config, resolve_endpoint,
+    resolve_endpoint_all,
+};
 use crate::{AgentHello, Intent, ServerMsg};
 
 async fn read_server_msg(
@@ -102,25 +106,27 @@ async fn send_health_beacon(ingress: SocketAddr, config: &TunConfig) -> anyhow::
     }
 }
 
+fn spawn_backend_task<F>(future: F) -> tokio::task::JoinHandle<()>
+where
+    F: std::future::Future<Output = ()> + 'static,
+{
+    match net::sock::backend_kind() {
+        net::sock::BackendKind::Tokio | net::sock::BackendKind::Epoll => {
+            tokio::task::spawn_local(future)
+        }
+        net::sock::BackendKind::Uring => net::sock::uring::spawn(future),
+    }
+}
+
 fn spawn_health_beacon_probe(
     ingress: SocketAddr,
     config: TunConfig,
 ) -> tokio::sync::oneshot::Receiver<anyhow::Result<()>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
-    match net::sock::backend_kind() {
-        net::sock::BackendKind::Tokio | net::sock::BackendKind::Epoll => {
-            tokio::task::spawn_local(async move {
-                let result = send_health_beacon(ingress, &config).await;
-                let _ = tx.send(result);
-            });
-        }
-        net::sock::BackendKind::Uring => {
-            net::sock::uring::spawn(async move {
-                let result = send_health_beacon(ingress, &config).await;
-                let _ = tx.send(result);
-            });
-        }
-    }
+    spawn_backend_task(async move {
+        let result = send_health_beacon(ingress, &config).await;
+        let _ = tx.send(result);
+    });
     rx
 }
 
@@ -142,13 +148,422 @@ fn tune_socket(conn: &net::sock::LureConnection) {
 struct SharedState {
     config: Arc<tokio::sync::RwLock<MiniTunConfig>>,
     session_slots: Arc<tokio::sync::Semaphore>,
+    seen_sessions: tokio::sync::Mutex<HashMap<[u8; 32], u64>>,
+}
+
+impl SharedState {
+    fn new(config: MiniTunConfig) -> Self {
+        Self {
+            config: Arc::new(tokio::sync::RwLock::new(config)),
+            session_slots: Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_TUNNEL_SESSIONS,
+            )),
+            seen_sessions: tokio::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn claim_session(&self, session: [u8; 32], now_ms: u64) -> bool {
+        let expires_at = now_ms.saturating_add(SESSION_DEDUP_TTL_MS);
+        self.claim_session_until(session, expires_at, now_ms).await
+    }
+
+    async fn claim_session_until(
+        &self,
+        session: [u8; 32],
+        expires_at: u64,
+        now_ms: u64,
+    ) -> bool {
+        let mut seen = self.seen_sessions.lock().await;
+        match record_seen_offer(&mut seen, session, expires_at, now_ms) {
+            OfferDedupResult::Accepted => true,
+            OfferDedupResult::Duplicate => false,
+            OfferDedupResult::CapacityExceeded => {
+                warn!(
+                    "session dedup table full; dropping session {:02x}",
+                    session[0]
+                );
+                false
+            }
+        }
+    }
+
+    fn try_acquire_session_permit(
+        &self,
+        session: [u8; 32],
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        match self.session_slots.clone().try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                warn!(
+                    "dropping session offer: session={:02x} \
+                     active_session_limit={MAX_CONCURRENT_TUNNEL_SESSIONS}",
+                    session[0]
+                );
+                None
+            }
+        }
+    }
 }
 
 const MAX_CONCURRENT_TUNNEL_SESSIONS: usize = 1000;
-const INITIAL_RECONNECT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(250);
-const HEALTH_BEACON_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+const MAX_SEEN_OFFERS: usize = 10_000;
+const MAX_SSE_EVENT_BYTES: usize = 64 * 1024;
+const SESSION_DEDUP_TTL_MS: u64 = 30_000;
+const DEFAULT_ON_DEMAND_IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
+const INITIAL_RECONNECT_BACKOFF: Duration = Duration::from_millis(250);
+const HEALTHY_CONNECTION_THRESHOLD: Duration = Duration::from_secs(2);
+const HEALTH_BEACON_INTERVAL: Duration = Duration::from_secs(15);
 const HEALTH_BEACON_WARN_EVERY: u8 = 3;
 const HEALTH_BEACON_RECONNECT_AFTER: u8 = 2;
+
+#[derive(Deserialize)]
+struct TunmasterOffer {
+    #[serde(rename = "tunnelIp")]
+    edge: SocketAddr,
+    token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SseEvent {
+    event: Option<String>,
+    data: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SseParseError {
+    Utf8(std::str::Utf8Error),
+    EventTooLarge,
+}
+
+impl std::fmt::Display for SseParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Utf8(err) => write!(f, "{err}"),
+            Self::EventTooLarge => write!(f, "SSE event exceeded {MAX_SSE_EVENT_BYTES} bytes"),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct SseParser {
+    event: Option<String>,
+    data_lines: Vec<String>,
+    data_bytes: usize,
+    oversized: bool,
+}
+
+impl SseParser {
+    fn feed_line(&mut self, line: &[u8]) -> Result<Option<SseEvent>, SseParseError> {
+        if line.is_empty() {
+            let event = self.event.take();
+            let oversized = std::mem::take(&mut self.oversized);
+            self.data_bytes = 0;
+            if oversized {
+                self.data_lines.clear();
+                return Err(SseParseError::EventTooLarge);
+            }
+            if self.data_lines.is_empty() {
+                return Ok(None);
+            }
+            let data = std::mem::take(&mut self.data_lines).join("\n");
+            return Ok(Some(SseEvent { event, data }));
+        }
+        if self.oversized || line.starts_with(b":") {
+            return Ok(None);
+        }
+        let (field, value) = match line.iter().position(|&b| b == b':') {
+            Some(colon) => {
+                let raw_val = &line[colon + 1..];
+                let val = raw_val.strip_prefix(b" ").unwrap_or(raw_val);
+                (&line[..colon], val)
+            }
+            None => (line, &[][..]),
+        };
+        match field {
+            b"event" => {
+                self.event = Some(
+                    std::str::from_utf8(value)
+                        .map_err(SseParseError::Utf8)?
+                        .to_owned(),
+                );
+            }
+            b"data" => {
+                // Count every data line (including empty lines) toward the cumulative bound.
+                self.data_bytes = self.data_bytes.saturating_add(value.len().saturating_add(1));
+                if self.data_bytes > MAX_SSE_EVENT_BYTES {
+                    self.oversized = true;
+                    self.data_lines.clear();
+                    return Ok(None);
+                }
+                self.data_lines.push(
+                    std::str::from_utf8(value)
+                        .map_err(SseParseError::Utf8)?
+                        .to_owned(),
+                );
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OfferDedupResult {
+    Accepted,
+    Duplicate,
+    CapacityExceeded,
+}
+
+fn record_seen_offer(
+    seen: &mut HashMap<[u8; 32], u64>,
+    session: [u8; 32],
+    expires_at: u64,
+    now: u64,
+) -> OfferDedupResult {
+    if seen.get(&session).is_some_and(|exp| *exp > now) {
+        return OfferDedupResult::Duplicate;
+    }
+    if seen.len() >= MAX_SEEN_OFFERS {
+        seen.retain(|_, exp| *exp > now);
+        if seen.len() >= MAX_SEEN_OFFERS {
+            return OfferDedupResult::CapacityExceeded;
+        }
+    }
+    seen.insert(session, expires_at);
+    OfferDedupResult::Accepted
+}
+
+fn matches_any_resolved_addr(edge: SocketAddr, resolved: &[SocketAddr]) -> bool {
+    resolved.contains(&edge)
+}
+
+async fn endpoint_matches_edge(endpoints: &[String], edge: SocketAddr) -> bool {
+    for endpoint in endpoints {
+        if resolve_endpoint_all(endpoint)
+            .await
+            .is_ok_and(|addrs| matches_any_resolved_addr(edge, &addrs))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn unix_millis() -> anyhow::Result<u64> {
+    Ok(u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis(),
+    )?)
+}
+
+#[derive(Default)]
+struct OnDemandListeners {
+    active: std::sync::Mutex<HashMap<SocketAddr, tokio::task::JoinHandle<()>>>,
+}
+
+impl OnDemandListeners {
+    fn ensure(&self, edge: SocketAddr, config: TunConfig, shared: Arc<SharedState>) {
+        let mut active = self.active.lock().expect("on-demand listener lock poisoned");
+        active.retain(|_, handle| !handle.is_finished());
+        if active.contains_key(&edge) {
+            return;
+        }
+        info!(
+            "starting on-demand tunnel listener: key_id={} edge={edge}",
+            config.label
+        );
+        let handle = spawn_backend_task(async move {
+            if let Err(err) = listen_once(
+                edge,
+                &config,
+                &shared,
+                Some(DEFAULT_ON_DEMAND_IDLE_TIMEOUT),
+            )
+            .await
+            {
+                warn!(
+                    "on-demand tunnel listener closed: key_id={} edge={edge} err={err}",
+                    config.label
+                );
+            }
+        });
+        active.insert(edge, handle);
+    }
+}
+
+impl Drop for OnDemandListeners {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.active.lock() {
+            for (_, handle) in active.drain() {
+                handle.abort();
+            }
+        }
+    }
+}
+
+async fn consume_offer(
+    offer: TunmasterOffer,
+    config: &TunConfig,
+    shared: &Arc<SharedState>,
+    on_demand: &OnDemandListeners,
+) -> anyhow::Result<()> {
+    let _: [u8; 32] = hex::decode(&offer.token)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid offer token"))?;
+    if endpoint_matches_edge(&config.endpoints, offer.edge).await {
+        on_demand.ensure(offer.edge, config.clone(), Arc::clone(shared));
+    } else {
+        warn!(
+            "ignoring tunmaster offer for {}: unconfigured Mach edge {}",
+            config.label, offer.edge
+        );
+    }
+    Ok(())
+}
+
+async fn listen_tunmaster_once(
+    url: &str,
+    config: &TunConfig,
+    shared: &Arc<SharedState>,
+    on_demand: &OnDemandListeners,
+    connected: &mut bool,
+) -> anyhow::Result<()> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .build()?;
+    let url = format!("{}/v1/offers", url.trim_end_matches('/'));
+    let credential = format!("{}:{}", config.label, hex::encode(config.secret));
+    let mut response = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.get(url).bearer_auth(credential).send(),
+    )
+    .await
+    .context("timed out waiting for Tunmaster SSE response headers")??
+    .error_for_status()?;
+    *connected = true;
+    let mut pending = Vec::new();
+    let mut parser = SseParser::default();
+    while let Some(chunk) = response.chunk().await? {
+        pending.extend_from_slice(&chunk);
+        while let Some(index) = pending.iter().position(|byte| *byte == b'\n') {
+            let mut line: Vec<u8> = pending.drain(..=index).collect();
+            if line.len() > MAX_SSE_EVENT_BYTES {
+                anyhow::bail!("tunmaster SSE line exceeded 64 KiB");
+            }
+            line.pop();
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            match parser.feed_line(&line) {
+                Ok(Some(sse)) if sse.event.as_deref() == Some("offer") => {
+                    match serde_json::from_str::<TunmasterOffer>(&sse.data) {
+                        Ok(offer) => {
+                            if let Err(err) =
+                                consume_offer(offer, config, shared, on_demand).await
+                            {
+                                warn!("ignoring tunmaster offer for {}: {err}", config.label);
+                            }
+                        }
+                        Err(err) => {
+                            warn!(
+                                "ignoring malformed tunmaster offer JSON for {}: {err}",
+                                config.label
+                            );
+                        }
+                    }
+                }
+                Ok(Some(_)) | Ok(None) => {}
+                Err(err) => {
+                    warn!("ignoring invalid SSE event for {}: {err}", config.label);
+                }
+            }
+        }
+        if pending.len() > MAX_SSE_EVENT_BYTES {
+            anyhow::bail!("tunmaster SSE line exceeded 64 KiB");
+        }
+    }
+    anyhow::bail!("tunmaster SSE stream closed")
+}
+
+struct StatusQueryRequest<'a> {
+    target: SocketAddr,
+    protocol_version: i32,
+    host: &'a str,
+    port: u16,
+    client_addr: Option<SocketAddr>,
+    proxy_protocol: bool,
+}
+
+async fn fetch_mc_status(req: &StatusQueryRequest<'_>) -> anyhow::Result<String> {
+    let mut conn = net::sock::LureConnection::connect(req.target).await?;
+    tune_socket(&conn);
+    if req.proxy_protocol {
+        let client_addr = req
+            .client_addr
+            .context("missing client address for PROXY header")?;
+        let header = build_proxy_protocol_v2_header(client_addr, req.target)?;
+        conn.write_all(header).await?;
+    }
+    let handshake = HandshakeC2s {
+        protocol_version: net::mc::VarInt(req.protocol_version),
+        server_address: net::mc::BoundedStr(req.host),
+        server_port: net::mc::BEu16(req.port),
+        next_state: HandshakeNextState::Status,
+    };
+    let mut bytes = Vec::new();
+    encode_packet(&mut bytes, &handshake)?;
+    encode_packet(&mut bytes, &StatusRequestC2s)?;
+    conn.write_all(bytes).await?;
+
+    let mut decoder = PacketDecoder::new();
+    let mut buffer = vec![0u8; 4096];
+    loop {
+        let (size, next) = conn.read_chunk(buffer).await?;
+        buffer = next;
+        if size == 0 {
+            anyhow::bail!("backend closed before status response");
+        }
+        decoder.queue_slice(&buffer[..size]);
+        if let Some(packet) = decoder.try_next_packet()? {
+            if packet.id != StatusResponseS2c::ID {
+                anyhow::bail!("unexpected backend status packet id {}", packet.id);
+            }
+            let mut body = packet.body.as_slice();
+            return Ok(StatusResponseS2c::decode_body(&mut body)?.json.0.to_owned());
+        }
+    }
+}
+
+async fn run_tunmaster(url: String, config: TunConfig, shared: Arc<SharedState>) {
+    let on_demand = OnDemandListeners::default();
+    let mut delay = {
+        let max_delay = shared.config.read().await.reconnect.as_duration();
+        initial_reconnect_delay(max_delay)
+    };
+    loop {
+        let max_delay = shared.config.read().await.reconnect.as_duration();
+        delay = delay.min(max_delay);
+        let started = tokio::time::Instant::now();
+        let mut connected = false;
+        let reset_backoff =
+            match listen_tunmaster_once(&url, &config, &shared, &on_demand, &mut connected).await {
+                Ok(()) => true,
+                Err(err) => {
+                    warn!(
+                        "tunmaster subscription disconnected for {}: {err}",
+                        config.label
+                    );
+                    connected && started.elapsed() >= HEALTHY_CONNECTION_THRESHOLD
+                }
+            };
+        if reset_backoff {
+            delay = initial_reconnect_delay(max_delay);
+        }
+        tokio::time::sleep(delay).await;
+        delay = next_reconnect_delay(delay, max_delay);
+    }
+}
 
 fn initial_reconnect_delay(max_delay: std::time::Duration) -> std::time::Duration {
     INITIAL_RECONNECT_BACKOFF.min(max_delay)
@@ -194,6 +609,7 @@ fn build_proxy_protocol_v2_header(
 
 async fn handle_session(
     shared: Arc<SharedState>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
     ingress: SocketAddr,
     config: TunConfig,
     session: [u8; 32],
@@ -201,15 +617,6 @@ async fn handle_session(
     target_override: Option<SocketAddr>, // v4: skip TargetAddr round-trip
 ) -> anyhow::Result<()> {
     let session_prefix = format!("{:02x}", session[0]);
-    let _permit = match shared.session_slots.clone().try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(_) => {
-            warn!(
-                "dropping session offer: session={session_prefix} active_session_limit={MAX_CONCURRENT_TUNNEL_SESSIONS}"
-            );
-            return Ok(());
-        }
-    };
     let connect_version = if target_override.is_some() {
         crate::VERSION
     } else {
@@ -286,7 +693,12 @@ async fn handle_session(
         "tunnel target received: key_id={} session={session_prefix} target={target}",
         config.label
     );
-    let mut target_conn = net::sock::LureConnection::connect(target).await?;
+    let mut target_conn = tokio::time::timeout(
+        Duration::from_secs(8),
+        net::sock::LureConnection::connect(target),
+    )
+    .await
+    .context("backend connect timeout")??;
     tune_socket(&target_conn);
     debug!(
         "backend connected: session={session_prefix} local={:?} peer={:?}",
@@ -351,87 +763,61 @@ async fn handle_query_inner(
         query.target
     );
 
-    let mut target_conn = net::sock::LureConnection::connect(query.target).await?;
-    tune_socket(&target_conn);
+    let server_host = query.server_address.to_string();
+    let json = fetch_mc_status(&StatusQueryRequest {
+        target: query.target,
+        protocol_version: query.protocol_version,
+        host: &server_host,
+        port: query.server_address.port(),
+        client_addr: None,
+        proxy_protocol: false,
+    })
+    .await?;
 
-    let hs = HandshakeC2s {
-        protocol_version: net::mc::VarInt(query.protocol_version),
-        server_address: net::mc::BoundedStr(&query.server_address.to_string()),
-        server_port: net::mc::BEu16(query.server_address.port()),
-        next_state: HandshakeNextState::Status,
-    };
-    let mut enc_buf = Vec::new();
-    encode_packet(&mut enc_buf, &hs)?;
-    target_conn.write_all(enc_buf).await?;
-    let mut enc_buf = Vec::new();
-    encode_packet(&mut enc_buf, &StatusRequestC2s)?;
-    target_conn.write_all(enc_buf).await?;
+    let mut agent_conn = crate::connect_agent(ingress).await?;
+    tune_socket(&agent_conn);
 
-    let mut read_buf: Vec<u8> = vec![0u8; 1024];
-    let mut dec = PacketDecoder::new();
-    loop {
-        let (n, next) = target_conn.read_chunk(read_buf).await?;
-        read_buf = next;
-        if n == 0 {
-            anyhow::bail!("backend closed during status query");
-        }
-        dec.queue_slice(&read_buf[..n]);
-        if let Some(frame) = dec.try_next_packet()? {
-            if frame.id != StatusResponseS2c::ID {
-                anyhow::bail!(
-                    "unexpected backend packet id {} during status query",
-                    frame.id
-                );
-            }
-            let mut body = frame.body.as_slice();
-            let response = StatusResponseS2c::decode_body(&mut body)?;
-            let json = response.json.0.to_owned();
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let hmac = crate::compute_agent_hmac(
+        &config.secret,
+        &config.key_id,
+        timestamp,
+        Intent::Query,
+        Some(&query.session),
+        None,
+        0,
+        None,
+    );
 
-            let mut agent_conn = crate::connect_agent(ingress).await?;
-            tune_socket(&agent_conn);
+    send_agent_hello(
+        &mut agent_conn,
+        AgentHello {
+            version: crate::VERSION,
+            intent: Intent::Query,
+            key_id: config.key_id,
+            timestamp,
+            hmac,
+            session: None,
+            forward: None,
+            query: Some(crate::QueryResponseV5Msg {
+                session: query.session,
+                json,
+            }),
+        },
+    )
+    .await?;
 
-            let timestamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_secs();
-            let hmac = crate::compute_agent_hmac(
-                &config.secret,
-                &config.key_id,
-                timestamp,
-                Intent::Query,
-                Some(&query.session),
-                None,
-                0,
-                None,
-            );
-
-            send_agent_hello(
-                &mut agent_conn,
-                AgentHello {
-                    version: crate::VERSION,
-                    intent: Intent::Query,
-                    key_id: config.key_id,
-                    timestamp,
-                    hmac,
-                    session: None,
-                    forward: None,
-                    query: Some(crate::QueryResponseV5Msg {
-                        session: query.session,
-                        json,
-                    }),
-                },
-            )
-            .await?;
-
-            info!("query response sent: session={session_prefix}",);
-            return Ok(());
-        }
-    }
+    info!("query response sent: session={session_prefix}");
+    Ok(())
 }
 
 async fn listen_once(
     ingress: SocketAddr,
     config: &TunConfig,
-    shared: Arc<SharedState>,
+    shared: &Arc<SharedState>,
+    idle_timeout: Option<Duration>,
 ) -> anyhow::Result<()> {
     let mut listener = crate::connect_agent(ingress).await?;
     tune_socket(&listener);
@@ -485,6 +871,7 @@ async fn listen_once(
     beacon_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut beacon_failures: u8 = 0;
     let mut beacon_probe: Option<tokio::sync::oneshot::Receiver<anyhow::Result<()>>> = None;
+    let mut idle_deadline = idle_timeout.map(|dur| tokio::time::Instant::now() + dur);
     loop {
         let msg = tokio::select! {
             maybe_beacon_result = async {
@@ -543,6 +930,18 @@ async fn listen_once(
                 beacon_probe = None;
                 continue;
             }
+            _ = async {
+                if let Some(deadline) = idle_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                }
+            }, if idle_deadline.is_some() => {
+                info!(
+                    "on-demand tunnel listener idle timeout reached, closing: \
+                     key_id={} endpoint={ingress}",
+                    config.label
+                );
+                return Ok(());
+            }
             msg = read_server_msg(&mut listener, &mut buf, &mut read_buf) => msg?,
             _ = beacon_interval.tick() => {
                 if beacon_probe.is_none() {
@@ -551,7 +950,9 @@ async fn listen_once(
                 continue;
             }
         };
+        idle_deadline = idle_timeout.map(|dur| tokio::time::Instant::now() + dur);
         let (session, ingress, client_addr, target_override) = match msg {
+            ServerMsg::SessionOffer(session) => (session, ingress, None, None),
             ServerMsg::ForwardRequest(forward) => {
                 (forward.session, forward.request.from, None, None)
             }
@@ -562,83 +963,54 @@ async fn listen_once(
                 Some(forward.request.to),
             ),
             ServerMsg::QueryRequestV5(query) => {
-                let config = TunConfig {
-                    key_id: config.key_id,
-                    secret: config.secret,
-                    label: config.label.clone(),
-                    endpoints: config.endpoints.clone(),
-                    proxy_protocol: config.proxy_protocol,
-                };
-                match net::sock::backend_kind() {
-                    net::sock::BackendKind::Tokio | net::sock::BackendKind::Epoll => {
-                        tokio::task::spawn_local(async move {
-                            if let Err(e) = handle_query(ingress, &config, query).await {
-                                error!("minitun handle_query failed: {e}");
-                            }
-                        });
+                let config = config.clone();
+                spawn_backend_task(async move {
+                    if let Err(e) = handle_query(ingress, &config, query).await {
+                        error!("minitun handle_query failed: {e}");
                     }
-                    net::sock::BackendKind::Uring => {
-                        net::sock::uring::spawn(async move {
-                            if let Err(e) = handle_query(ingress, &config, query).await {
-                                error!("minitun handle_query failed: {e}");
-                            }
-                        });
-                    }
-                }
+                });
                 continue;
             }
             _ => continue,
         };
         let session_prefix = format!("{:02x}", session[0]);
+        let Some(permit) = shared.try_acquire_session_permit(session) else {
+            continue;
+        };
+        if !shared.claim_session(session, unix_millis()?).await {
+            debug!("dropping duplicate session wake-up: session={session_prefix}");
+            continue;
+        }
         info!(
             "session forwarded: session={session_prefix} ingress={ingress} client={client_addr:?}",
         );
-        let config = TunConfig {
-            key_id: config.key_id,
-            secret: config.secret,
-            label: config.label.clone(),
-            endpoints: config.endpoints.clone(),
-            proxy_protocol: config.proxy_protocol,
-        };
-        let shared = Arc::clone(&shared);
-        match net::sock::backend_kind() {
-            net::sock::BackendKind::Tokio | net::sock::BackendKind::Epoll => {
-                tokio::task::spawn_local(async move {
-                    if let Err(e) = handle_session(
-                        shared,
-                        ingress,
-                        config,
-                        session,
-                        client_addr,
-                        target_override,
-                    )
-                    .await
-                    {
-                        error!("minitun handle_session failed: {e}");
-                    }
-                });
+        let config = config.clone();
+        let shared = Arc::clone(shared);
+        spawn_backend_task(async move {
+            if let Err(e) = handle_session(
+                shared,
+                permit,
+                ingress,
+                config,
+                session,
+                client_addr,
+                target_override,
+            )
+            .await
+            {
+                error!("minitun handle_session failed: {e}");
             }
-            net::sock::BackendKind::Uring => {
-                net::sock::uring::spawn(async move {
-                    if let Err(e) = handle_session(
-                        shared,
-                        ingress,
-                        config,
-                        session,
-                        client_addr,
-                        target_override,
-                    )
-                    .await
-                    {
-                        error!("minitun handle_session failed: {e}");
-                    }
-                });
-            }
-        }
+        });
     }
 }
 
 async fn run(config: TunConfig, shared: Arc<SharedState>) {
+    if let Ok(url) = std::env::var("TUNMASTER_URL") {
+        if !url.trim().is_empty() {
+            run_tunmaster(url, config, shared).await;
+            return;
+        }
+    }
     let mut delay = {
         let cfg = shared.config.read().await;
         initial_reconnect_delay(cfg.reconnect.as_duration())
@@ -674,7 +1046,7 @@ async fn run(config: TunConfig, shared: Arc<SharedState>) {
             }
         };
 
-        match listen_once(ingress, &config, Arc::clone(&shared)).await {
+        match listen_once(ingress, &config, &shared, None).await {
             Ok(()) => {
                 delay = initial_reconnect_delay(max_delay);
             }
@@ -693,16 +1065,9 @@ async fn run(config: TunConfig, shared: Arc<SharedState>) {
 }
 
 fn spawn_tunnel_task(tc: TunConfig, shared: Arc<SharedState>) -> tokio::task::JoinHandle<()> {
-    match net::sock::backend_kind() {
-        net::sock::BackendKind::Tokio | net::sock::BackendKind::Epoll => {
-            tokio::task::spawn_local(async move {
-                run(tc, shared).await;
-            })
-        }
-        net::sock::BackendKind::Uring => net::sock::uring::spawn(async move {
-            run(tc, shared).await;
-        }),
-    }
+    spawn_backend_task(async move {
+        run(tc, shared).await;
+    })
 }
 
 // =============================================================================
@@ -822,12 +1187,7 @@ pub(super) async fn run_orchestrator(
     write_pid_file(&pid_path)?;
     let _pid_guard = PidFileGuard(pid_path.clone());
 
-    let shared_config = Arc::new(tokio::sync::RwLock::new(initial_config.clone()));
-    let session_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TUNNEL_SESSIONS));
-    let shared = Arc::new(SharedState {
-        config: Arc::clone(&shared_config),
-        session_slots,
-    });
+    let shared = Arc::new(SharedState::new(initial_config.clone()));
 
     let mut task_map: HashMap<[u8; 8], tokio::task::JoinHandle<()>> = HashMap::new();
     let mut active_configs: HashMap<[u8; 8], TunConfig> = HashMap::new();
@@ -882,9 +1242,18 @@ pub(super) async fn run_orchestrator(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{
+        collections::HashMap,
+        net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+        sync::Arc,
+        time::Duration,
+    };
 
-    use super::{initial_reconnect_delay, next_reconnect_delay};
+    use super::{
+        MAX_SEEN_OFFERS, MiniTunConfig, OfferDedupResult, SESSION_DEDUP_TTL_MS, SharedState,
+        SseEvent, SseParser, TunmasterOffer, initial_reconnect_delay, matches_any_resolved_addr,
+        next_reconnect_delay, record_seen_offer,
+    };
 
     #[test]
     fn reconnect_backoff_starts_at_initial_when_cap_is_larger() {
@@ -915,5 +1284,185 @@ mod tests {
         assert_eq!(second, Duration::from_millis(500));
         assert_eq!(third, Duration::from_secs(1));
         assert_eq!(fourth, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn sse_parser_handles_single_line_data() {
+        let mut parser = SseParser::default();
+        assert_eq!(parser.feed_line(b"event: offer").unwrap(), None);
+        assert_eq!(parser.feed_line(b"data: {\"id\":\"abc\"}").unwrap(), None);
+        assert_eq!(
+            parser.feed_line(b"").unwrap(),
+            Some(SseEvent {
+                event: Some("offer".to_owned()),
+                data: "{\"id\":\"abc\"}".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn sse_parser_joins_multiline_data_with_newlines() {
+        let mut parser = SseParser::default();
+        assert_eq!(parser.feed_line(b"event: offer").unwrap(), None);
+        assert_eq!(parser.feed_line(b"data: {\"a\":").unwrap(), None);
+        assert_eq!(parser.feed_line(b"data: 1}").unwrap(), None);
+        assert_eq!(
+            parser.feed_line(b"").unwrap(),
+            Some(SseEvent {
+                event: Some("offer".to_owned()),
+                data: "{\"a\":\n1}".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn sse_parser_accepts_no_space_after_colon() {
+        let mut parser = SseParser::default();
+        assert_eq!(parser.feed_line(b"event:offer").unwrap(), None);
+        assert_eq!(parser.feed_line(b"data:{\"ok\":true}").unwrap(), None);
+        assert_eq!(
+            parser.feed_line(b"").unwrap(),
+            Some(SseEvent {
+                event: Some("offer".to_owned()),
+                data: "{\"ok\":true}".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn sse_parser_ignores_comments_and_unknown_events() {
+        let mut parser = SseParser::default();
+        assert_eq!(parser.feed_line(b":keepalive").unwrap(), None);
+        assert_eq!(parser.feed_line(b"").unwrap(), None);
+
+        assert_eq!(parser.feed_line(b"event: ping").unwrap(), None);
+        assert_eq!(parser.feed_line(b"data: pong").unwrap(), None);
+        let event = parser.feed_line(b"").unwrap().unwrap();
+        assert_ne!(event.event.as_deref(), Some("offer"));
+        assert_eq!(event.data, "pong");
+    }
+
+    #[test]
+    fn sse_parser_survives_malformed_json_and_continues_stream() {
+        let mut parser = SseParser::default();
+
+        // First event has malformed JSON
+        assert_eq!(parser.feed_line(b"event: offer").unwrap(), None);
+        assert_eq!(parser.feed_line(b"data: {not valid json").unwrap(), None);
+        let bad = parser.feed_line(b"").unwrap().unwrap();
+        assert_eq!(bad.event.as_deref(), Some("offer"));
+        assert!(serde_json::from_str::<TunmasterOffer>(&bad.data).is_err());
+
+        // Subsequent valid offer still parses cleanly
+        let valid_json = concat!(
+            r#"{"tunnelIp":"127.0.0.1:25565","#,
+            r#""token":"0000000000000000000000000000000000000000000000000000000000000001"}"#
+        );
+        assert_eq!(parser.feed_line(b"event: offer").unwrap(), None);
+        let data_line = format!("data: {valid_json}");
+        assert_eq!(parser.feed_line(data_line.as_bytes()).unwrap(), None);
+        let good = parser.feed_line(b"").unwrap().unwrap();
+        assert_eq!(good.event.as_deref(), Some("offer"));
+        let offer: TunmasterOffer = serde_json::from_str(&good.data).unwrap();
+        assert_eq!(offer.edge, "127.0.0.1:25565".parse().unwrap());
+    }
+
+    #[test]
+    fn offer_replay_dedup_keyed_by_session_bytes() {
+        let mut seen: HashMap<[u8; 32], u64> = HashMap::new();
+        let session = [0xABu8; 32];
+
+        assert_eq!(
+            record_seen_offer(&mut seen, session, 2_000, 1_000),
+            OfferDedupResult::Accepted
+        );
+        assert_eq!(
+            record_seen_offer(&mut seen, session, 2_000, 1_500),
+            OfferDedupResult::Duplicate
+        );
+        // Once expired, same session ID can be accepted again
+        assert_eq!(
+            record_seen_offer(&mut seen, session, 3_000, 2_000),
+            OfferDedupResult::Accepted
+        );
+    }
+
+    #[test]
+    fn offer_replay_dedup_prunes_expired_at_capacity() {
+        let mut seen: HashMap<[u8; 32], u64> = HashMap::with_capacity(MAX_SEEN_OFFERS);
+        for i in 0..MAX_SEEN_OFFERS {
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            seen.insert(id, 500);
+        }
+        let fresh = [0xFFu8; 32];
+        assert_eq!(
+            record_seen_offer(&mut seen, fresh, 2_000, 1_000),
+            OfferDedupResult::Accepted
+        );
+        assert_eq!(seen.len(), 1);
+    }
+
+    #[test]
+    fn multi_address_endpoint_matching_checks_all_records() {
+        let addr_a = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 25577);
+        let addr_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 25577);
+        let addr_v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 25577);
+        let wrong_port = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 25578);
+        let unknown = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)), 25577);
+
+        let resolved = [addr_a, addr_b, addr_v6];
+        assert!(matches_any_resolved_addr(addr_a, &resolved));
+        assert!(matches_any_resolved_addr(addr_b, &resolved));
+        assert!(matches_any_resolved_addr(addr_v6, &resolved));
+        assert!(!matches_any_resolved_addr(wrong_port, &resolved));
+        assert!(!matches_any_resolved_addr(unknown, &resolved));
+    }
+
+    #[tokio::test]
+    async fn shared_state_claim_session_deduplicates_dual_dispatch() {
+        let shared = Arc::new(SharedState::new(MiniTunConfig::default()));
+        let session = [0x42u8; 32];
+        let now_ms = 10_000;
+
+        // First caller (e.g. Tunmaster SSE) claims the session; second (binary Intent::Listen)
+        // drops the duplicate within TTL.
+        assert!(shared.claim_session(session, now_ms).await);
+        assert!(!shared.claim_session(session, now_ms + 50).await);
+
+        // Concurrent dual-dispatch callers racing on a fresh session: exactly one wins.
+        let raced = [0x43u8; 32];
+        let (sse_won, binary_won) = tokio::join!(
+            shared.claim_session(raced, now_ms + 100),
+            shared.claim_session(raced, now_ms + 100),
+        );
+        assert_ne!(sse_won, binary_won);
+
+        // Once the dedup TTL elapses, the original session can be claimed again.
+        assert!(
+            shared
+                .claim_session(session, now_ms + SESSION_DEDUP_TTL_MS)
+                .await
+        );
+    }
+
+    #[test]
+    fn sse_parser_bounds_cumulative_data_including_empty_lines() {
+        let mut parser = SseParser::default();
+        assert_eq!(parser.feed_line(b"event: offer").unwrap(), None);
+        for _ in 0..=super::MAX_SSE_EVENT_BYTES {
+            assert_eq!(parser.feed_line(b"data:").unwrap(), None);
+        }
+        assert_eq!(
+            parser.feed_line(b""),
+            Err(super::SseParseError::EventTooLarge)
+        );
+
+        // Parser resets cleanly for subsequent valid events.
+        assert_eq!(parser.feed_line(b"event: offer").unwrap(), None);
+        assert_eq!(parser.feed_line(b"data: {\"ok\":true}").unwrap(), None);
+        let ev = parser.feed_line(b"").unwrap().expect("recovered event");
+        assert_eq!(ev.event.as_deref(), Some("offer"));
+        assert_eq!(ev.data, "{\"ok\":true}");
     }
 }

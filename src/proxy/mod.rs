@@ -29,8 +29,8 @@ use crate::{
         ClientFail, ClientIntent, IntentTag, ThreatControlService, ratelimit::RateLimiterController,
     },
     tunnel::{
-        MasterForwardTunnelRequest, SessionToken, TokenKeyId, TunnelAgentController,
-        TunnelAgentDispatch, TunnelAgentMode, TunnelRegistry,
+        BinaryTunnelDispatch, MasterForwardTunnelRequest, SessionToken, TokenKeyId,
+        TunnelAgentController, TunnelAgentDispatch, TunnelAgentMode, TunnelRegistry,
     },
     utils::{OwnedStatic, leak, logging::LureLogger, spawn_named},
 };
@@ -47,6 +47,15 @@ use helpers::{
 
 fn rpc_url_from_env() -> Option<String> {
     dotenvy::var("MACH_RPC").ok()
+}
+
+fn configured_tunmaster_url(config: &LureConfig) -> Option<&str> {
+    config
+        .tunnel
+        .tunmaster_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
 }
 
 /// Read and parse an incoming HAProxy PROXY protocol v2 header from a
@@ -686,6 +695,26 @@ impl Lure {
             duration: Duration::from_secs(1),
         };
         let config = self.config_snapshot().await;
+        let req = match self
+            .threat
+            .nuisance(client.recv::<StatusRequestC2s>(), INTENT)
+            .await
+        {
+            Ok(Ok(packet)) => packet,
+            Ok(Err(err)) | Err(err) => {
+                if let Some(ClientFail::Timeout { intent, .. }) = err.downcast_ref::<ClientFail>() {
+                    LureLogger::deadline_missed(
+                        "client status query request",
+                        intent.duration,
+                        Some(&client_addr),
+                        None,
+                    );
+                } else {
+                    LureLogger::parser_failure(&client_addr, "client status query request", &err);
+                }
+                return Err(err);
+            }
+        };
         let Some(resolved) = resolved else {
             self.status_error(
                 &mut client,
@@ -707,8 +736,8 @@ impl Lure {
         } else {
             None
         };
-        let pretend_tunnel = resolved_key_id
-            .is_some_and(|key_id| should_pretend_tunnel_key(&config, key_id));
+        let pretend_tunnel =
+            resolved_key_id.is_some_and(|key_id| should_pretend_tunnel_key(&config, key_id));
         let use_tunnel = requested_tunnel && !pretend_tunnel;
 
         // Check OverrideQuery flag: serve placeholder without contacting backend
@@ -875,31 +904,6 @@ impl Lure {
             EncodedConnection::new(backend, SocketIntent::GreetToBackend)
         };
 
-        let req = match self
-            .threat
-            .nuisance(client.recv::<StatusRequestC2s>(), INTENT)
-            .await
-        {
-            Ok(Ok(packet)) => packet,
-            Ok(Err(err)) => {
-                LureLogger::parser_failure(&client_addr, "client status query request", &err);
-                return Err(err);
-            }
-            Err(err) => {
-                if let Some(ClientFail::Timeout { intent, .. }) = err.downcast_ref::<ClientFail>() {
-                    LureLogger::deadline_missed(
-                        "client status query request",
-                        intent.duration,
-                        Some(&client_addr),
-                        None,
-                    );
-                } else {
-                    LureLogger::parser_failure(&client_addr, "client status query request", &err);
-                }
-                return Err(err);
-            }
-        };
-
         server.send(&req).await?;
 
         let response = match server.recv::<StatusResponseS2c>().await {
@@ -1058,8 +1062,8 @@ impl Lure {
         // into tunnel mode with @tunnel-key or @<key_id>.
         let resolved_key_id = self.resolve_tunnel_key_id(route.as_ref(), tunnel).await;
         let config = self.config_snapshot().await;
-        let pretend_tunnel = resolved_key_id
-            .is_some_and(|key_id| should_pretend_tunnel_key(&config, key_id));
+        let pretend_tunnel =
+            resolved_key_id.is_some_and(|key_id| should_pretend_tunnel_key(&config, key_id));
 
         if requested_tunnel && !pretend_tunnel {
             if let Some(key_id) = resolved_key_id {
@@ -1223,6 +1227,8 @@ impl Lure {
         let mut session_bytes = [0u8; 32];
         fill_random(&mut session_bytes)?;
         let session_token = SessionToken(session_bytes);
+        let from = self.tunnel_forward_addr().await?;
+        let dispatch = self.tunnel_agent_dispatch().await?;
 
         let receiver = self
             .tunnel_agents
@@ -1232,26 +1238,16 @@ impl Lure {
                     session: session_token,
                     ttl: 1,
                     client_addr: route.proxied().then_some(client_addr),
-                    tunnel_agent_request: tun::TunnelAgentRequest {
-                        from: self.tunnel_forward_addr().await?,
-                        to: target,
-                    },
+                    tunnel_agent_request: tun::TunnelAgentRequest { from, to: target },
                 },
                 target,
                 &route.auth_mode,
-                self.tunnel_agent_dispatch().await?,
+                dispatch,
             )
             .await?;
 
-        match timeout(Duration::from_secs(10), receiver).await {
-            Ok(Ok(mut accepted)) => {
-                if route.proxied() && accepted.agent_version < tun::VERSION {
-                    let config = self.config_snapshot().await;
-                    let header = backend::proxy_protocol_header(&config, client_addr)?;
-                    accepted.connection.write_all(header).await?;
-                }
-                Ok(accepted.connection)
-            }
+        let mut accepted = match timeout(Duration::from_secs(10), receiver).await {
+            Ok(Ok(accepted)) => accepted,
             Ok(Err(_)) => {
                 self.tunnels
                     .rollback_local_session(key_id, session_token)
@@ -1264,7 +1260,14 @@ impl Lure {
                     .await;
                 anyhow::bail!("tunnel agent connect timeout");
             }
+        };
+
+        if route.proxied() && accepted.agent_version < tun::VERSION {
+            let config = self.config_snapshot().await;
+            let header = backend::proxy_protocol_header(&config, client_addr)?;
+            accepted.connection.write_all(header).await?;
         }
+        Ok(accepted.connection)
     }
 
     async fn handle_tunnel_ingress(
@@ -1275,13 +1278,15 @@ impl Lure {
         let key_id = TokenKeyId(hello.key_id);
         match hello.intent {
             tun::Intent::Listen => {
+                let idle_timeout = self.config_snapshot().await.tunnel.idle_timeout();
                 self.tunnels
-                    .register_listener(
+                    .register_listener_with_idle_timeout(
                         key_id,
                         hello.timestamp,
                         hello.hmac,
                         connection,
                         hello.version,
+                        idle_timeout,
                     )
                     .await?;
             }
@@ -1403,13 +1408,21 @@ impl Lure {
     }
 
     async fn tunnel_agent_dispatch(&self) -> anyhow::Result<TunnelAgentDispatch> {
-        let master_url = self.config.read().await.tunnel.master_url.clone();
-        let Some(master_url) = master_url.filter(|value| !value.trim().is_empty()) else {
-            return Ok(TunnelAgentDispatch::LocalAgent);
+        let (master_url, tunmaster_url) = {
+            let config = self.config.read().await;
+            (
+                config.tunnel.master_url.clone(),
+                configured_tunmaster_url(&config).map(str::to_owned),
+            )
         };
-        Ok(TunnelAgentDispatch::Master(resolve_socket_addr(
-            &master_url,
-        )?))
+        let binary = match master_url.filter(|value| !value.trim().is_empty()) {
+            Some(master_url) => BinaryTunnelDispatch::Master(resolve_socket_addr(&master_url)?),
+            None => BinaryTunnelDispatch::LocalAgent,
+        };
+        Ok(TunnelAgentDispatch {
+            binary,
+            tunmaster_url,
+        })
     }
 
     async fn tunnel_forward_addr(&self) -> anyhow::Result<SocketAddr> {

@@ -1,6 +1,24 @@
 use super::*;
 
 impl TunnelRegistry {
+    pub async fn authorize_route_key(
+        &self,
+        key_id: TokenKeyId,
+        auth_mode: &AuthMode,
+    ) -> anyhow::Result<()> {
+        if !self.tokens.read().await.contains_key(&key_id) {
+            anyhow::bail!("tunnel token not registered for key_id");
+        }
+        match auth_mode {
+            AuthMode::Public => anyhow::bail!("public routes require different handling"),
+            AuthMode::Protected => Ok(()),
+            AuthMode::Restricted { allowed_tokens } if allowed_tokens.contains(&key_id.0) => Ok(()),
+            AuthMode::Restricted { .. } => {
+                anyhow::bail!("key_id not authorized for this route (restricted auth_mode)")
+            }
+        }
+    }
+
     /// Load tokens from configuration
     pub async fn load_tokens(&self, config: &crate::config::TunnelConfig) -> anyhow::Result<()> {
         let mut tokens = self.tokens.write().await;
@@ -156,8 +174,28 @@ impl TunnelRegistry {
         key_id: TokenKeyId,
         timestamp: u64,
         hmac: [u8; 32],
+        connection: LureConnection,
+        agent_version: u8,
+    ) -> anyhow::Result<()> {
+        self.register_listener_with_idle_timeout(
+            key_id,
+            timestamp,
+            hmac,
+            connection,
+            agent_version,
+            None,
+        )
+        .await
+    }
+
+    pub async fn register_listener_with_idle_timeout(
+        self: &Arc<Self>,
+        key_id: TokenKeyId,
+        timestamp: u64,
+        hmac: [u8; 32],
         mut connection: LureConnection,
         agent_version: u8,
+        idle_timeout: Option<Duration>,
     ) -> anyhow::Result<()> {
         let peer_addr = *connection.addr();
 
@@ -196,11 +234,28 @@ impl TunnelRegistry {
             let mut keepalive_interval = tokio::time::interval(LISTENER_KEEPALIVE_INTERVAL);
             keepalive_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+            let idle_sleep = tokio::time::sleep(Duration::ZERO);
+            tokio::pin!(idle_sleep);
+            if let Some(dur) = idle_timeout {
+                idle_sleep.as_mut().reset(tokio::time::Instant::now() + dur);
+            }
+
             loop {
                 let maybe_cmd = tokio::select! {
+                    biased;
                     cmd = rx.recv() => cmd,
                     _ = keepalive_interval.tick(), if agent_version >= tun::VERSION => {
                         Some(TunnelCommand::Affirmation([0u8; 32]))
+                    }
+                    () = &mut idle_sleep, if idle_timeout.is_some() => {
+                        log::info!(
+                            "tunnel: closing idle listener for key_id={} after {:?}",
+                            key_id_prefix(&key_id.0),
+                            idle_timeout.unwrap_or_default()
+                        );
+                        rx.close();
+                        let _ = connection.shutdown().await;
+                        break;
                     }
                 };
                 let Some(cmd) = maybe_cmd else {
@@ -213,6 +268,10 @@ impl TunnelRegistry {
                     break;
                 };
 
+                let resets_idle = matches!(
+                    cmd,
+                    TunnelCommand::ForwardRequest { .. } | TunnelCommand::QueryRequest { .. }
+                );
                 let mut buf = Vec::new();
                 match cmd {
                     TunnelCommand::Affirmation(token) => {
@@ -268,6 +327,9 @@ impl TunnelRegistry {
                 if connection.write_all(buf).await.is_err() {
                     break;
                 }
+                if resets_idle && let Some(dur) = idle_timeout {
+                    idle_sleep.as_mut().reset(tokio::time::Instant::now() + dur);
+                }
             }
             let mut agents = registry.agents.write().await;
             if let Some(active) = agents.get(&key_id)
@@ -296,6 +358,8 @@ impl TunnelRegistry {
             )
         };
 
+        self.agent_registered.notify_waiters();
+
         if let Some(old) = old {
             LureLogger::tunnel_agent_replaced(
                 &key_id_prefix(&key_id.0),
@@ -317,31 +381,9 @@ impl TunnelRegistry {
         target: SocketAddr,
         auth_mode: &AuthMode,
     ) -> anyhow::Result<oneshot::Receiver<AcceptedTunnelConnection>> {
-        // If the key_id isn't currently registered, don't offer a session (prevents
-        // offering to stale/removed tokens and avoids pending-session leaks).
-        {
-            let tokens = self.tokens.read().await;
-            if !tokens.contains_key(&key_id) {
-                anyhow::bail!("tunnel token not registered for key_id");
-            }
-        }
-
-        // Check if this key_id is authorized for this route
-        match auth_mode {
-            AuthMode::Public => {
-                // Public routes don't use tunnel auth
-                anyhow::bail!("public routes require different handling");
-            }
-            AuthMode::Protected => {
-                // Any valid token (already validated) can access
-            }
-            AuthMode::Restricted { allowed_tokens } => {
-                // Only specific tokens allowed
-                if !allowed_tokens.contains(&key_id.0) {
-                    anyhow::bail!("key_id not authorized for this route (restricted auth_mode)");
-                }
-            }
-        }
+        // If the key_id isn't currently registered or authorized, don't offer a session
+        // (prevents offering to stale/removed tokens and avoids pending-session leaks).
+        self.authorize_route_key(key_id, auth_mode).await?;
 
         let (tx, rx) = oneshot::channel();
         {
@@ -387,46 +429,60 @@ impl TunnelRegistry {
         ttl: u8,
         client_addr: Option<SocketAddr>,
     ) -> anyhow::Result<()> {
-        {
-            let tokens = self.tokens.read().await;
-            if !tokens.contains_key(&key_id) {
-                anyhow::bail!("tunnel token not registered for key_id");
-            }
-        }
+        self.forward_request_to_agent_with_wait(
+            key_id, session, request, ttl, client_addr, false,
+        )
+        .await
+    }
 
-        {
-            let mut agents = self.agents.write().await;
-            if let Some(agent) = agents.get_mut(&key_id) {
-                agent.offers_sent = agent.offers_sent.saturating_add(1);
+    pub(super) async fn forward_request_to_agent_with_wait(
+        &self,
+        key_id: TokenKeyId,
+        session: SessionToken,
+        request: tun::TunnelAgentRequest,
+        ttl: u8,
+        client_addr: Option<SocketAddr>,
+        wait_for_listener: bool,
+    ) -> anyhow::Result<()> {
+        let deliver = async {
+            loop {
+                // Register for wakeups before checking the map to catch concurrent registration.
+                let registered = self.agent_registered.notified();
+                if !self.tokens.read().await.contains_key(&key_id) {
+                    anyhow::bail!("tunnel token not registered for key_id");
+                }
+                let agent_tx = self.agents.write().await.get_mut(&key_id).map(|agent| {
+                    agent.offers_sent = agent.offers_sent.saturating_add(1);
+                    agent.tx.clone()
+                });
+                if let Some(tx) = agent_tx
+                    && tx.send(TunnelCommand::ForwardRequest {
+                        session,
+                        ttl,
+                        request,
+                        client_addr,
+                    })
+                    .await
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+                if !wait_for_listener {
+                    LureLogger::tunnel_agent_missing(
+                        &key_id_prefix(&key_id.0),
+                        &format!("{:02x}", session.0[0]),
+                    );
+                    anyhow::bail!("no active tunnel agent available for key_id");
+                }
+                registered.await;
             }
-        }
-
-        let agent_tx = { self.agents.read().await.get(&key_id).map(|a| a.tx.clone()) };
-        let Some(agent_tx) = agent_tx else {
-            LureLogger::tunnel_agent_missing(
-                &key_id_prefix(&key_id.0),
-                &format!("{:02x}", session.0[0]),
-            );
-            anyhow::bail!("no active tunnel agent registered for key_id");
         };
-
-        if agent_tx
-            .send(TunnelCommand::ForwardRequest {
-                session,
-                ttl,
-                request,
-                client_addr,
-            })
-            .await
-            .is_ok()
-        {
-            Ok(())
+        if wait_for_listener {
+            timeout(ACK_TIMEOUT, deliver)
+                .await
+                .context("timed out delivering tunnel offer to a binary listener")?
         } else {
-            LureLogger::tunnel_agent_missing(
-                &key_id_prefix(&key_id.0),
-                &format!("{:02x}", session.0[0]),
-            );
-            anyhow::bail!("failed to notify tunnel agent")
+            deliver.await
         }
     }
 
@@ -548,7 +604,7 @@ impl TunnelRegistry {
 
         LureLogger::tunnel_session_accepted(&key_id_prefix(&key_id.0), &pending.target);
 
-        if agent_version < tun::VERSION {
+        if agent_version < tun::V4_VERSION {
             // v3 / legacy: send TargetAddr so agent knows where to connect
             let mut buf = Vec::new();
             tun::encode_server_msg(&tun::ServerMsg::TargetAddr(pending.target), &mut buf);
@@ -872,5 +928,55 @@ mod tests {
             }
             other => panic!("unexpected server msg: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn authorize_route_key_checks_registration_and_auth_modes() {
+        let registry = TunnelRegistry::default();
+        let key_bytes = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77];
+        let other_key = [0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
+        let key_id = TokenKeyId(key_bytes);
+
+        // Unregistered key fails
+        assert!(
+            registry
+                .authorize_route_key(key_id, &AuthMode::Protected)
+                .await
+                .is_err()
+        );
+
+        let entry = TokenEntry {
+            key_id: "0011223344556677".to_string(),
+            secret: "0000000000000000000000000000000000000000000000000000000000000000".to_string(),
+            name: None,
+            zone: None,
+        };
+        registry.upsert_token(&entry).await.unwrap();
+
+        // Public routes are rejected
+        assert!(
+            registry
+                .authorize_route_key(key_id, &AuthMode::Public)
+                .await
+                .is_err()
+        );
+
+        // Protected routes allow any registered token
+        assert!(
+            registry
+                .authorize_route_key(key_id, &AuthMode::Protected)
+                .await
+                .is_ok()
+        );
+
+        // Restricted routes allow listed tokens and deny unlisted tokens
+        let allowed = AuthMode::Restricted {
+            allowed_tokens: vec![key_bytes],
+        };
+        let denied = AuthMode::Restricted {
+            allowed_tokens: vec![other_key],
+        };
+        assert!(registry.authorize_route_key(key_id, &allowed).await.is_ok());
+        assert!(registry.authorize_route_key(key_id, &denied).await.is_err());
     }
 }

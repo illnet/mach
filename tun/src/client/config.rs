@@ -327,17 +327,25 @@ pub(super) fn parse_endpoints(raw: &str) -> Vec<String> {
         .collect()
 }
 
-pub(super) async fn resolve_endpoint(endpoint: &str) -> anyhow::Result<SocketAddr> {
+pub(super) async fn resolve_endpoint_all(endpoint: &str) -> anyhow::Result<Vec<SocketAddr>> {
     if let Ok(addr) = endpoint.parse::<SocketAddr>() {
-        return Ok(addr);
+        return Ok(vec![addr]);
     }
 
     let endpoint = endpoint.to_string();
     let endpoint_for_lookup = endpoint.clone();
-    let mut addrs = tokio::task::spawn_blocking(move || endpoint_for_lookup.to_socket_addrs())
-        .await
-        .context("endpoint DNS resolution task failed")??;
-    addrs
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("no addresses found for endpoint: {endpoint}"))
+    let addrs: Vec<SocketAddr> =
+        tokio::task::spawn_blocking(move || endpoint_for_lookup.to_socket_addrs())
+            .await
+            .context("endpoint DNS resolution task failed")??
+            .collect();
+    if addrs.is_empty() {
+        anyhow::bail!("no addresses found for endpoint: {endpoint}");
+    }
+    Ok(addrs)
+}
+
+pub(super) async fn resolve_endpoint(endpoint: &str) -> anyhow::Result<SocketAddr> {
+    let addrs = resolve_endpoint_all(endpoint).await?;
+    Ok(addrs[0])
 }

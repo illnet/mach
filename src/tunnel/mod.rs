@@ -176,10 +176,17 @@ pub enum TunnelAgentMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// Where tunnel offer should be dispatched.
-pub enum TunnelAgentDispatch {
+/// Binary tunnel transport target.
+pub enum BinaryTunnelDispatch {
     LocalAgent,
     Master(SocketAddr),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+/// Where tunnel offers should be dispatched (binary transport + optional Tunmaster SSE).
+pub struct TunnelAgentDispatch {
+    pub binary: BinaryTunnelDispatch,
+    pub tunmaster_url: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,6 +225,7 @@ pub struct TunnelRegistry {
     agents: RwLock<HashMap<TokenKeyId, AgentRecord>>,
     /// Monotonic id for per-key agent generations.
     agent_gen: std::sync::atomic::AtomicU64,
+    agent_registered: tokio::sync::Notify,
     /// Pending sessions
     pending: RwLock<HashMap<SessionToken, PendingSession>>,
     /// Pending query responses
@@ -278,6 +286,7 @@ impl Default for TunnelRegistry {
             pending_query: RwLock::new(HashMap::new()),
             expired_sessions: std::sync::atomic::AtomicU64::new(0),
             agent_gen: std::sync::atomic::AtomicU64::new(1),
+            agent_registered: tokio::sync::Notify::new(),
             endpoint_cache: tokio::sync::RwLock::new(Vec::new()),
         }
     }
@@ -287,6 +296,36 @@ impl TunnelAgentController {
     #[must_use]
     pub fn new(registry: Arc<TunnelRegistry>) -> Self {
         Self { registry }
+    }
+
+    async fn forward_request_to_tunmaster(
+        request: &MasterForwardTunnelRequest,
+        base_url: &str,
+    ) -> anyhow::Result<()> {
+        let token = std::env::var("TUNMASTER_API_TOKEN")
+            .context("TUNMASTER_API_TOKEN is required for Tunmaster offers")?;
+        let url = format!("{}/v1/offers", base_url.trim_end_matches('/'));
+        let offer = serde_json::json!({
+            "token": hex::encode(request.session.0),
+            "key_id": hex::encode(request.tunnel_id.0),
+            "tunnelIp": request.tunnel_agent_request.from.to_string(),
+            "expires_at": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64 + 10_000,
+        });
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(3))
+            .build()?;
+        let response = client
+            .post(url)
+            .bearer_auth(token)
+            .json(&offer)
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            anyhow::bail!("Tunmaster rejected offer with {}", response.status());
+        }
+        Ok(())
     }
 
     pub async fn dispatch_router_request(
@@ -303,28 +342,80 @@ impl TunnelAgentController {
             .prepare_local_session(tunnel_id, session, target, auth_mode)
             .await?;
 
-        let dispatch_result = match dispatch {
-            TunnelAgentDispatch::LocalAgent => {
-                self.registry
-                    .forward_request_to_agent(
-                        tunnel_id,
-                        session,
-                        request.tunnel_agent_request,
-                        0,
-                        request.client_addr,
-                    )
-                    .await
-            }
-            TunnelAgentDispatch::Master(master_addr) => {
-                self.forward_request_to_master(
-                    MasterForwardTunnelRequest {
-                        ttl: request.ttl.max(1),
-                        ..request
-                    },
-                    master_addr,
+        let registry = Arc::clone(&self.registry);
+        let binary_dispatch = dispatch.binary;
+        let binary_request = request;
+        let wait_for_listener = dispatch.tunmaster_url.is_some();
+        let binary_fut = async move {
+            let send_local = |wait_for_listener| {
+                registry.forward_request_to_agent_with_wait(
+                    tunnel_id,
+                    session,
+                    binary_request.tunnel_agent_request,
+                    0,
+                    binary_request.client_addr,
+                    wait_for_listener,
                 )
-                .await
+            };
+            match binary_dispatch {
+                BinaryTunnelDispatch::LocalAgent => send_local(wait_for_listener).await,
+                BinaryTunnelDispatch::Master(master_addr) => {
+                    let forward_to_master = Self::forward_request_to_master_with_registry(
+                        &registry,
+                        MasterForwardTunnelRequest {
+                            ttl: binary_request.ttl.max(1),
+                            ..binary_request
+                        },
+                        master_addr,
+                    );
+                    if !wait_for_listener {
+                        return forward_to_master.await;
+                    }
+                    // SSE wakes a listener on the ingress edge, even in master mode.
+                    let mut master = std::pin::pin!(forward_to_master);
+                    let mut local = std::pin::pin!(send_local(true));
+                    tokio::select! {
+                        result = &mut master => match result {
+                            Ok(()) => Ok(()),
+                            Err(err) => local.await.context(err),
+                        },
+                        result = &mut local => match result {
+                            Ok(()) => Ok(()),
+                            Err(err) => master.await.context(err),
+                        },
+                    }
+                }
             }
+        };
+
+        let dispatch_result = match dispatch.tunmaster_url {
+            Some(url) => {
+                let binary = spawn_named("tunnel-binary-dispatch", binary_fut);
+                let mut binary = std::pin::pin!(async move { binary?.await? });
+
+                // Dropping either join handle leaves that dispatch running.
+                let tunmaster = spawn_named("tunnel-tunmaster-dispatch", async move {
+                    let result = Self::forward_request_to_tunmaster(&request, &url).await;
+                    if let Err(err) = &result {
+                        log::warn!("tunnel: Tunmaster offer dispatch failed: {err}");
+                    }
+                    result
+                });
+                let mut tunmaster = std::pin::pin!(async move { tunmaster?.await? });
+
+                tokio::select! {
+                    biased;
+                    result = &mut binary => match result {
+                        Ok(()) => Ok(()),
+                        Err(err) => combine_dispatch_results(Err(err), Some(tunmaster.await)),
+                    },
+                    result = &mut tunmaster => match result {
+                        Ok(()) => Ok(()),
+                        Err(err) => combine_dispatch_results(binary.await, Some(Err(err))),
+                    },
+                }
+            }
+            None => binary_fut.await,
         };
 
         if let Err(err) = dispatch_result {
@@ -381,18 +472,16 @@ impl TunnelAgentController {
             .await
     }
 
-    async fn forward_request_to_master(
-        &self,
+    async fn forward_request_to_master_with_registry(
+        registry: &TunnelRegistry,
         request: MasterForwardTunnelRequest,
         master_addr: SocketAddr,
     ) -> anyhow::Result<()> {
-        let secret = self
-            .registry
+        let secret = registry
             .secret_for_key(&request.tunnel_id)
             .await
             .ok_or_else(|| anyhow::anyhow!("no tunnel secret loaded for key_id"))?;
 
-        let mut connection = tun::connect_agent(master_addr).await?;
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs();
@@ -424,11 +513,13 @@ impl TunnelAgentController {
         };
         let mut buf = Vec::new();
         tun::encode_agent_hello(&hello, &mut buf)?;
-        connection.write_all(buf).await?;
 
-        let mut recv_bytes = Vec::new();
-        let mut read_buf = vec![0u8; 1024];
         let ack_result = timeout(ACK_TIMEOUT, async {
+            let mut connection = tun::connect_agent(master_addr).await?;
+            connection.write_all(buf).await?;
+
+            let mut recv_bytes = Vec::new();
+            let mut read_buf = vec![0u8; 1024];
             loop {
                 if let Some((msg, consumed)) = tun::decode_server_msg(&recv_bytes)? {
                     recv_bytes.drain(..consumed);
@@ -455,5 +546,77 @@ impl TunnelAgentController {
             Ok(Err(e)) => Err(e),
             Err(_) => anyhow::bail!("timed out waiting for master acknowledgment"),
         }
+    }
+}
+
+pub(crate) fn combine_dispatch_results(
+    binary: anyhow::Result<()>,
+    tunmaster: Option<anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    match (binary, tunmaster) {
+        (Ok(()), _) => Ok(()),
+        (Err(err), Some(Ok(()))) => {
+            debug!("tunnel: binary offer dispatch failed (Tunmaster succeeded): {err}");
+            Ok(())
+        }
+        (Err(binary_err), Some(Err(tunmaster_err))) => {
+            anyhow::bail!(
+                "all tunnel dispatch transports failed: binary={binary_err}; \
+                 tunmaster={tunmaster_err}"
+            )
+        }
+        (Err(binary_err), None) => Err(binary_err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{DEFAULT_TUNNEL_IDLE_TIMEOUT_SECS, TunnelConfig};
+
+    #[test]
+    fn tunnel_config_idle_timeout_defaults_custom_and_disabled() {
+        let default_cfg = TunnelConfig::default();
+        assert_eq!(
+            default_cfg.idle_timeout(),
+            Some(Duration::from_secs(DEFAULT_TUNNEL_IDLE_TIMEOUT_SECS))
+        );
+
+        let custom_cfg = TunnelConfig {
+            idle_timeout_secs: Some(120),
+            ..TunnelConfig::default()
+        };
+        assert_eq!(custom_cfg.idle_timeout(), Some(Duration::from_secs(120)));
+
+        let disabled_cfg = TunnelConfig {
+            idle_timeout_secs: Some(0),
+            ..TunnelConfig::default()
+        };
+        assert_eq!(disabled_cfg.idle_timeout(), None);
+    }
+
+    #[test]
+    fn combine_dispatch_results_succeeds_if_any_transport_succeeds() {
+        assert!(combine_dispatch_results(Ok(()), None).is_ok());
+        assert!(combine_dispatch_results(Ok(()), Some(Ok(()))).is_ok());
+        assert!(
+            combine_dispatch_results(Ok(()), Some(Err(anyhow::anyhow!("sse down")))).is_ok()
+        );
+        assert!(
+            combine_dispatch_results(Err(anyhow::anyhow!("no listener")), Some(Ok(()))).is_ok()
+        );
+
+        let both_err = combine_dispatch_results(
+            Err(anyhow::anyhow!("no listener")),
+            Some(Err(anyhow::anyhow!("sse down"))),
+        )
+        .unwrap_err();
+        let msg = both_err.to_string();
+        assert!(msg.contains("no listener"));
+        assert!(msg.contains("sse down"));
+
+        let binary_only_err =
+            combine_dispatch_results(Err(anyhow::anyhow!("no listener")), None).unwrap_err();
+        assert!(binary_only_err.to_string().contains("no listener"));
     }
 }

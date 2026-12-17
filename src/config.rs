@@ -173,6 +173,9 @@ pub struct RouteFlagsConfig {
     pub allowed_tokens: Vec<String>,
 }
 
+/// Default idle timeout for tunnel `Intent::Listen` connections (seconds).
+pub const DEFAULT_TUNNEL_IDLE_TIMEOUT_SECS: u64 = 3600;
+
 /// Tunnel configuration for HMAC token registry
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 #[serde(default)]
@@ -184,8 +187,26 @@ pub struct TunnelConfig {
     /// Optional master Lure endpoint for slave forwarded-request flow.
     #[serde(default)]
     pub master_url: Option<String>,
+    /// HTTP base URL of the standalone Tunmaster offer relay.
+    #[serde(default)]
+    pub tunmaster_url: Option<String>,
+    /// Idle timeout in seconds for inactive `Intent::Listen` agent connections.
+    /// Defaults to 3600s when omitted; set to 0 to disable edge-side idle close.
+    #[serde(default)]
+    pub idle_timeout_secs: Option<u64>,
     #[serde(default)]
     pub endpoints: Vec<EndpointInfo>,
+}
+
+impl TunnelConfig {
+    /// Effective idle timeout for `Intent::Listen` connections (`None` disables).
+    #[must_use]
+    pub fn idle_timeout(&self) -> Option<std::time::Duration> {
+        let secs = self
+            .idle_timeout_secs
+            .unwrap_or(DEFAULT_TUNNEL_IDLE_TIMEOUT_SECS);
+        (secs > 0).then(|| std::time::Duration::from_secs(secs))
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
