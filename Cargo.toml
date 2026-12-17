@@ -74,7 +74,7 @@ sentry = { version = "0.48.0", default-features = false, features = [
 
 [features]
 # by default we build HTTP-only
-default = ["mimalloc", "tokio_unstable"]
+default = ["mimalloc"]
 # if you want gRPC support, `cargo build --features grpc-tonic`
 grpc-tonic = ["opentelemetry-otlp/grpc-tonic"]
 mimalloc = ["dep:mimalloc"]
@@ -82,6 +82,9 @@ tokio_unstable = []
 verbose = ["dep:opentelemetry-stdout"]
 packet-debug = ["net/packet-debug"]
 uring = ["net/uring"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tokio_unstable)'] }
 
 [profile.release]
 incremental = true

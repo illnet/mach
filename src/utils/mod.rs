@@ -46,18 +46,24 @@ pub fn leak<T>(inner: T) -> &'static T {
     Box::leak(Box::new(inner))
 }
 
-/// Spawns named local task on current Tokio local runtime.
+/// Spawns a local task on the current Tokio local runtime (named when built with `--cfg tokio_unstable`).
 pub fn spawn_named<F>(
-    _name: &str,
+    name: &str,
     future: F,
 ) -> Result<tokio::task::JoinHandle<F::Output>, std::io::Error>
 where
     F: Future + 'static,
     F::Output: 'static,
 {
-    // Tokio's task Builder is only available with the tokio_unstable compiler
-    // cfg. Preserve local task spawning in regular builds; the name is unused.
-    Ok(tokio::task::spawn_local(future))
+    #[cfg(tokio_unstable)]
+    {
+        tokio::task::Builder::new().name(name).spawn_local(future)
+    }
+    #[cfg(not(tokio_unstable))]
+    {
+        let _ = name;
+        Ok(tokio::task::spawn_local(future))
+    }
 }
 
 #[derive(Default, Debug)]
