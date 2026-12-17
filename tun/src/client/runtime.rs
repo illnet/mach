@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
@@ -149,7 +149,6 @@ struct SharedState {
     config: Arc<tokio::sync::RwLock<MiniTunConfig>>,
     session_slots: Arc<tokio::sync::Semaphore>,
     seen_sessions: tokio::sync::Mutex<HashMap<[u8; 32], u64>>,
-    on_demand_edges: tokio::sync::RwLock<HashSet<([u8; 8], SocketAddr)>>,
 }
 
 impl SharedState {
@@ -160,13 +159,21 @@ impl SharedState {
                 MAX_CONCURRENT_TUNNEL_SESSIONS,
             )),
             seen_sessions: tokio::sync::Mutex::new(HashMap::new()),
-            on_demand_edges: tokio::sync::RwLock::new(HashSet::new()),
         }
     }
 
     async fn claim_session(&self, session: [u8; 32], now_ms: u64) -> bool {
-        let mut seen = self.seen_sessions.lock().await;
         let expires_at = now_ms.saturating_add(SESSION_DEDUP_TTL_MS);
+        self.claim_session_until(session, expires_at, now_ms).await
+    }
+
+    async fn claim_session_until(
+        &self,
+        session: [u8; 32],
+        expires_at: u64,
+        now_ms: u64,
+    ) -> bool {
+        let mut seen = self.seen_sessions.lock().await;
         match record_seen_offer(&mut seen, session, expires_at, now_ms) {
             OfferDedupResult::Accepted => true,
             OfferDedupResult::Duplicate => false,
@@ -179,10 +186,28 @@ impl SharedState {
             }
         }
     }
+
+    fn try_acquire_session_permit(
+        &self,
+        session: [u8; 32],
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        match self.session_slots.clone().try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                warn!(
+                    "dropping session offer: session={:02x} \
+                     active_session_limit={MAX_CONCURRENT_TUNNEL_SESSIONS}",
+                    session[0]
+                );
+                None
+            }
+        }
+    }
 }
 
 const MAX_CONCURRENT_TUNNEL_SESSIONS: usize = 1000;
 const MAX_SEEN_OFFERS: usize = 10_000;
+const MAX_SSE_EVENT_BYTES: usize = 64 * 1024;
 const SESSION_DEDUP_TTL_MS: u64 = 30_000;
 const DEFAULT_ON_DEMAND_IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
 const INITIAL_RECONNECT_BACKOFF: Duration = Duration::from_millis(250);
@@ -207,23 +232,46 @@ struct SseEvent {
     data: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SseParseError {
+    Utf8(std::str::Utf8Error),
+    EventTooLarge,
+}
+
+impl std::fmt::Display for SseParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Utf8(err) => write!(f, "{err}"),
+            Self::EventTooLarge => write!(f, "SSE event exceeded {MAX_SSE_EVENT_BYTES} bytes"),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct SseParser {
     event: Option<String>,
     data_lines: Vec<String>,
+    data_bytes: usize,
+    oversized: bool,
 }
 
 impl SseParser {
-    fn feed_line(&mut self, line: &[u8]) -> Result<Option<SseEvent>, std::str::Utf8Error> {
+    fn feed_line(&mut self, line: &[u8]) -> Result<Option<SseEvent>, SseParseError> {
         if line.is_empty() {
             let event = self.event.take();
+            let oversized = std::mem::take(&mut self.oversized);
+            self.data_bytes = 0;
+            if oversized {
+                self.data_lines.clear();
+                return Err(SseParseError::EventTooLarge);
+            }
             if self.data_lines.is_empty() {
                 return Ok(None);
             }
             let data = std::mem::take(&mut self.data_lines).join("\n");
             return Ok(Some(SseEvent { event, data }));
         }
-        if line.starts_with(b":") {
+        if self.oversized || line.starts_with(b":") {
             return Ok(None);
         }
         let (field, value) = match line.iter().position(|&b| b == b':') {
@@ -236,10 +284,25 @@ impl SseParser {
         };
         match field {
             b"event" => {
-                self.event = Some(std::str::from_utf8(value)?.to_owned());
+                self.event = Some(
+                    std::str::from_utf8(value)
+                        .map_err(SseParseError::Utf8)?
+                        .to_owned(),
+                );
             }
             b"data" => {
-                self.data_lines.push(std::str::from_utf8(value)?.to_owned());
+                // Count every data line (including empty lines) toward the cumulative bound.
+                self.data_bytes = self.data_bytes.saturating_add(value.len().saturating_add(1));
+                if self.data_bytes > MAX_SSE_EVENT_BYTES {
+                    self.oversized = true;
+                    self.data_lines.clear();
+                    return Ok(None);
+                }
+                self.data_lines.push(
+                    std::str::from_utf8(value)
+                        .map_err(SseParseError::Utf8)?
+                        .to_owned(),
+                );
             }
             _ => {}
         }
@@ -297,44 +360,56 @@ fn unix_millis() -> anyhow::Result<u64> {
     )?)
 }
 
-async fn ensure_on_demand_listener(
-    edge: SocketAddr,
-    config: TunConfig,
-    shared: Arc<SharedState>,
-) {
-    let key = (config.key_id, edge);
-    {
-        let mut edges = shared.on_demand_edges.write().await;
-        if !edges.insert(key) {
+#[derive(Default)]
+struct OnDemandListeners {
+    active: std::sync::Mutex<HashMap<SocketAddr, tokio::task::JoinHandle<()>>>,
+}
+
+impl OnDemandListeners {
+    fn ensure(&self, edge: SocketAddr, config: TunConfig, shared: Arc<SharedState>) {
+        let mut active = self.active.lock().expect("on-demand listener lock poisoned");
+        active.retain(|_, handle| !handle.is_finished());
+        if active.contains_key(&edge) {
             return;
         }
+        info!(
+            "starting on-demand tunnel listener: key_id={} edge={edge}",
+            config.label
+        );
+        let handle = spawn_backend_task(async move {
+            if let Err(err) = listen_once(
+                edge,
+                &config,
+                &shared,
+                Some(DEFAULT_ON_DEMAND_IDLE_TIMEOUT),
+            )
+            .await
+            {
+                warn!(
+                    "on-demand tunnel listener closed: key_id={} edge={edge} err={err}",
+                    config.label
+                );
+            }
+        });
+        active.insert(edge, handle);
     }
-    info!(
-        "starting on-demand tunnel listener: key_id={} edge={edge}",
-        config.label
-    );
-    spawn_backend_task(async move {
-        if let Err(err) = listen_once(
-            edge,
-            &config,
-            &shared,
-            Some(DEFAULT_ON_DEMAND_IDLE_TIMEOUT),
-        )
-        .await
-        {
-            warn!(
-                "on-demand tunnel listener closed: key_id={} edge={edge} err={err}",
-                config.label
-            );
+}
+
+impl Drop for OnDemandListeners {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.active.lock() {
+            for (_, handle) in active.drain() {
+                handle.abort();
+            }
         }
-        shared.on_demand_edges.write().await.remove(&key);
-    });
+    }
 }
 
 async fn consume_offer(
     offer: TunmasterOffer,
     config: &TunConfig,
     shared: &Arc<SharedState>,
+    on_demand: &OnDemandListeners,
 ) -> anyhow::Result<()> {
     let now = unix_millis()?;
     if offer.key_id != config.label || offer.expires_at <= now {
@@ -350,23 +425,34 @@ async fn consume_offer(
         );
         return Ok(());
     }
+    let now = unix_millis()?;
+    if offer.expires_at <= now || offer.expires_at > now.saturating_add(30_000) {
+        return Ok(());
+    }
     let bytes = hex::decode(&offer.id)?;
     let session: [u8; 32] = bytes
         .try_into()
         .map_err(|_| anyhow::anyhow!("invalid offer id"))?;
-    if !shared.claim_session(session, now).await {
+    let Some(permit) = shared.try_acquire_session_permit(session) else {
+        return Ok(());
+    };
+    if !shared
+        .claim_session_until(session, offer.expires_at, now)
+        .await
+    {
         debug!(
             "dropping duplicate tunmaster offer: session={:02x}",
             session[0]
         );
         return Ok(());
     }
-    ensure_on_demand_listener(offer.edge, config.clone(), Arc::clone(shared)).await;
+    on_demand.ensure(offer.edge, config.clone(), Arc::clone(shared));
     let config = config.clone();
     let shared = Arc::clone(shared);
     spawn_backend_task(async move {
         if let Err(err) = handle_session(
             shared,
+            permit,
             offer.edge,
             config,
             session,
@@ -385,6 +471,7 @@ async fn listen_tunmaster_once(
     url: &str,
     config: &TunConfig,
     shared: &Arc<SharedState>,
+    on_demand: &OnDemandListeners,
     connected: &mut bool,
 ) -> anyhow::Result<()> {
     let client = reqwest::Client::builder()
@@ -403,11 +490,11 @@ async fn listen_tunmaster_once(
     let mut parser = SseParser::default();
     while let Some(chunk) = response.chunk().await? {
         pending.extend_from_slice(&chunk);
-        if pending.len() > 64 * 1024 {
-            anyhow::bail!("tunmaster SSE event exceeded 64 KiB");
-        }
         while let Some(index) = pending.iter().position(|byte| *byte == b'\n') {
             let mut line: Vec<u8> = pending.drain(..=index).collect();
+            if line.len() > MAX_SSE_EVENT_BYTES {
+                anyhow::bail!("tunmaster SSE line exceeded 64 KiB");
+            }
             line.pop();
             if line.last() == Some(&b'\r') {
                 line.pop();
@@ -416,7 +503,9 @@ async fn listen_tunmaster_once(
                 Ok(Some(sse)) if sse.event.as_deref() == Some("offer") => {
                     match serde_json::from_str::<TunmasterOffer>(&sse.data) {
                         Ok(offer) => {
-                            if let Err(err) = consume_offer(offer, config, shared).await {
+                            if let Err(err) =
+                                consume_offer(offer, config, shared, on_demand).await
+                            {
                                 warn!("ignoring tunmaster offer for {}: {err}", config.label);
                             }
                         }
@@ -430,9 +519,12 @@ async fn listen_tunmaster_once(
                 }
                 Ok(Some(_)) | Ok(None) => {}
                 Err(err) => {
-                    warn!("ignoring non-UTF-8 SSE line for {}: {err}", config.label);
+                    warn!("ignoring invalid SSE event for {}: {err}", config.label);
                 }
             }
+        }
+        if pending.len() > MAX_SSE_EVENT_BYTES {
+            anyhow::bail!("tunmaster SSE line exceeded 64 KiB");
         }
     }
     anyhow::bail!("tunmaster SSE stream closed")
@@ -488,6 +580,7 @@ async fn fetch_mc_status(req: &StatusQueryRequest<'_>) -> anyhow::Result<String>
 }
 
 async fn run_tunmaster(url: String, config: TunConfig, shared: Arc<SharedState>) {
+    let on_demand = OnDemandListeners::default();
     let mut delay = {
         let max_delay = shared.config.read().await.reconnect.as_duration();
         initial_reconnect_delay(max_delay)
@@ -498,7 +591,7 @@ async fn run_tunmaster(url: String, config: TunConfig, shared: Arc<SharedState>)
         let started = tokio::time::Instant::now();
         let mut connected = false;
         let reset_backoff =
-            match listen_tunmaster_once(&url, &config, &shared, &mut connected).await {
+            match listen_tunmaster_once(&url, &config, &shared, &on_demand, &mut connected).await {
                 Ok(()) => true,
                 Err(err) => {
                     warn!(
@@ -560,6 +653,7 @@ fn build_proxy_protocol_v2_header(
 
 async fn handle_session(
     shared: Arc<SharedState>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
     ingress: SocketAddr,
     config: TunConfig,
     session: [u8; 32],
@@ -567,16 +661,6 @@ async fn handle_session(
     target_override: Option<SocketAddr>, // v4: skip TargetAddr round-trip
 ) -> anyhow::Result<()> {
     let session_prefix = format!("{:02x}", session[0]);
-    let _permit = match shared.session_slots.clone().try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(_) => {
-            warn!(
-                "dropping session offer: session={session_prefix} \
-                 active_session_limit={MAX_CONCURRENT_TUNNEL_SESSIONS}"
-            );
-            return Ok(());
-        }
-    };
     let connect_version = if target_override.is_some() {
         crate::VERSION
     } else {
@@ -934,6 +1018,9 @@ async fn listen_once(
             _ => continue,
         };
         let session_prefix = format!("{:02x}", session[0]);
+        let Some(permit) = shared.try_acquire_session_permit(session) else {
+            continue;
+        };
         if !shared.claim_session(session, unix_millis()?).await {
             debug!("dropping duplicate session wake-up: session={session_prefix}");
             continue;
@@ -946,6 +1033,7 @@ async fn listen_once(
         spawn_backend_task(async move {
             if let Err(e) = handle_session(
                 shared,
+                permit,
                 ingress,
                 config,
                 session,
@@ -1404,5 +1492,25 @@ mod tests {
                 .claim_session(session, now_ms + SESSION_DEDUP_TTL_MS)
                 .await
         );
+    }
+
+    #[test]
+    fn sse_parser_bounds_cumulative_data_including_empty_lines() {
+        let mut parser = SseParser::default();
+        assert_eq!(parser.feed_line(b"event: offer").unwrap(), None);
+        for _ in 0..=super::MAX_SSE_EVENT_BYTES {
+            assert_eq!(parser.feed_line(b"data:").unwrap(), None);
+        }
+        assert_eq!(
+            parser.feed_line(b""),
+            Err(super::SseParseError::EventTooLarge)
+        );
+
+        // Parser resets cleanly for subsequent valid events.
+        assert_eq!(parser.feed_line(b"event: offer").unwrap(), None);
+        assert_eq!(parser.feed_line(b"data: {\"ok\":true}").unwrap(), None);
+        let ev = parser.feed_line(b"").unwrap().expect("recovered event");
+        assert_eq!(ev.event.as_deref(), Some("offer"));
+        assert_eq!(ev.data, "{\"ok\":true}");
     }
 }

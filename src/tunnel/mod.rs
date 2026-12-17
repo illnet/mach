@@ -343,24 +343,28 @@ impl TunnelAgentController {
             .prepare_local_session(tunnel_id, session, target, auth_mode)
             .await?;
 
-        let binary_fut = async {
-            match dispatch.binary {
+        let registry = Arc::clone(&self.registry);
+        let binary_dispatch = dispatch.binary;
+        let binary_request = request;
+        let binary_fut = async move {
+            match binary_dispatch {
                 BinaryTunnelDispatch::LocalAgent => {
-                    self.registry
+                    registry
                         .forward_request_to_agent(
                             tunnel_id,
                             session,
-                            request.tunnel_agent_request,
+                            binary_request.tunnel_agent_request,
                             0,
-                            request.client_addr,
+                            binary_request.client_addr,
                         )
                         .await
                 }
                 BinaryTunnelDispatch::Master(master_addr) => {
-                    self.forward_request_to_master(
+                    Self::forward_request_to_master_with_registry(
+                        &registry,
                         MasterForwardTunnelRequest {
-                            ttl: request.ttl.max(1),
-                            ..request
+                            ttl: binary_request.ttl.max(1),
+                            ..binary_request
                         },
                         master_addr,
                     )
@@ -369,18 +373,41 @@ impl TunnelAgentController {
             }
         };
 
-        let (binary_res, tunmaster_res) = match dispatch.tunmaster_url {
+        let dispatch_result = match dispatch.tunmaster_url {
             Some(url) => {
-                let (binary_res, tunmaster_res) = tokio::join!(
-                    binary_fut,
-                    self.forward_request_to_tunmaster(&request, &url)
-                );
-                (binary_res, Some(tunmaster_res))
+                let (bin_tx, mut bin_rx) = oneshot::channel();
+                let _ = spawn_named("tunnel-binary-dispatch", async move {
+                    let res = binary_fut.await;
+                    if let Err(res) = bin_tx.send(res)
+                        && let Err(err) = res
+                    {
+                        debug!(
+                            "tunnel: binary offer dispatch failed (Tunmaster succeeded): {err}"
+                        );
+                    }
+                });
+                let tunmaster_res = self.forward_request_to_tunmaster(&request, &url).await;
+                match tunmaster_res {
+                    Ok(()) => {
+                        if let Ok(Err(err)) = bin_rx.try_recv() {
+                            debug!(
+                                "tunnel: binary offer dispatch failed (Tunmaster succeeded): {err}"
+                            );
+                        }
+                        Ok(())
+                    }
+                    Err(tm_err) => {
+                        let binary_res = bin_rx.await.unwrap_or_else(|_| {
+                            Err(anyhow::anyhow!("binary dispatch task dropped"))
+                        });
+                        combine_dispatch_results(binary_res, Some(Err(tm_err)))
+                    }
+                }
             }
-            None => (binary_fut.await, None),
+            None => combine_dispatch_results(binary_fut.await, None),
         };
 
-        if let Err(err) = combine_dispatch_results(binary_res, tunmaster_res) {
+        if let Err(err) = dispatch_result {
             self.registry
                 .rollback_local_session(tunnel_id, session)
                 .await;
@@ -434,18 +461,16 @@ impl TunnelAgentController {
             .await
     }
 
-    async fn forward_request_to_master(
-        &self,
+    async fn forward_request_to_master_with_registry(
+        registry: &TunnelRegistry,
         request: MasterForwardTunnelRequest,
         master_addr: SocketAddr,
     ) -> anyhow::Result<()> {
-        let secret = self
-            .registry
+        let secret = registry
             .secret_for_key(&request.tunnel_id)
             .await
             .ok_or_else(|| anyhow::anyhow!("no tunnel secret loaded for key_id"))?;
 
-        let mut connection = tun::connect_agent(master_addr).await?;
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs();
@@ -477,11 +502,13 @@ impl TunnelAgentController {
         };
         let mut buf = Vec::new();
         tun::encode_agent_hello(&hello, &mut buf)?;
-        connection.write_all(buf).await?;
 
-        let mut recv_bytes = Vec::new();
-        let mut read_buf = vec![0u8; 1024];
         let ack_result = timeout(ACK_TIMEOUT, async {
+            let mut connection = tun::connect_agent(master_addr).await?;
+            connection.write_all(buf).await?;
+
+            let mut recv_bytes = Vec::new();
+            let mut read_buf = vec![0u8; 1024];
             loop {
                 if let Some((msg, consumed)) = tun::decode_server_msg(&recv_bytes)? {
                     recv_bytes.drain(..consumed);
