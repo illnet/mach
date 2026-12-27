@@ -1186,12 +1186,19 @@ impl Lure {
 
     async fn try_tunnel_status_query_fast_path(
         &self,
-        _route: &Route,
+        route: &Route,
         target: SocketAddr,
         key_id: TokenKeyId,
         handshake: &OwnedHandshake,
         _client_addr: SocketAddr,
     ) -> anyhow::Result<Option<String>> {
+        // QueryRequestV5 does not carry PROXY protocol metadata or the raw
+        // client hostname; fall back to a full tunnel status connection when
+        // the backend expects either.
+        if route.proxied() || route.preserve_host() {
+            return Ok(None);
+        }
+
         let agent_version = self.tunnels.agent_version(key_id).await.unwrap_or(0);
         if agent_version < tun::VERSION {
             return Ok(None);
