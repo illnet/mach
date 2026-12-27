@@ -116,10 +116,10 @@ async fn init_handshake(
 }
 
 async fn open_backend_connection(address: SocketAddr) -> anyhow::Result<LureConnection> {
-    let stream = timeout(Duration::from_secs(3), LureConnection::connect(address)).await??;
+    let stream = timeout(Duration::from_secs(10), LureConnection::connect(address)).await??;
     debug!("Connected to backend: {address}");
 
-    if dotenvy::var("NO_NODELAY").is_err()
+    if super::tcp_nodelay_enabled()
         && let Err(e) = stream.set_nodelay(true)
     {
         LureLogger::tcp_nodelay_failed(&e);

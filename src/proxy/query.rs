@@ -101,7 +101,7 @@ pub async fn handle_ping_pong_local(
 ) -> anyhow::Result<()> {
     let intent = ClientIntent {
         tag: IntentTag::Query,
-        duration: std::time::Duration::from_secs(1),
+        duration: std::time::Duration::from_secs(5),
     };
 
     let ping = match threat

@@ -213,7 +213,7 @@ impl TunnelRegistry {
             )
             .await?;
 
-        let (tx, mut rx) = mpsc::channel(8);
+        let (tx, mut rx) = mpsc::channel(128);
         let id = self
             .agent_gen
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -353,7 +353,7 @@ impl TunnelRegistry {
                     tx: tx.clone(),
                     connected_at: Instant::now(),
                     last_beacon_at: Instant::now(),
-                    offers_sent: 0,
+                    offers_sent: std::sync::atomic::AtomicU64::new(0),
                 },
             )
         };
@@ -451,8 +451,10 @@ impl TunnelRegistry {
                 if !self.tokens.read().await.contains_key(&key_id) {
                     anyhow::bail!("tunnel token not registered for key_id");
                 }
-                let agent_tx = self.agents.write().await.get_mut(&key_id).map(|agent| {
-                    agent.offers_sent = agent.offers_sent.saturating_add(1);
+                let agent_tx = self.agents.read().await.get(&key_id).map(|agent| {
+                    agent
+                        .offers_sent
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     agent.tx.clone()
                 });
                 if let Some(tx) = agent_tx
@@ -706,7 +708,9 @@ impl TunnelRegistry {
                     now.duration_since(record.connected_at).as_millis(),
                 )
                 .unwrap_or(u64::MAX),
-                offers_sent: record.offers_sent,
+                offers_sent: record
+                    .offers_sent
+                    .load(std::sync::atomic::Ordering::Relaxed),
             });
         }
         agent_out.sort_by(|a, b| a.key_id.cmp(&b.key_id));

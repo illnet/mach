@@ -1,6 +1,6 @@
 use std::{
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -12,7 +12,6 @@ use net::mc::{
 };
 use tokio::{
     sync::{RwLock, Semaphore},
-    task::yield_now,
     time::{error::Elapsed, interval, timeout},
 };
 
@@ -58,6 +57,12 @@ fn configured_tunmaster_url(config: &LureConfig) -> Option<&str> {
         .filter(|url| !url.is_empty())
 }
 
+pub(super) fn tcp_nodelay_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| dotenvy::var("NO_NODELAY").is_err())
+}
+
+const PROXY_PROTOCOL_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// Read and parse an incoming HAProxy PROXY protocol v2 header from a
 /// freshly-accepted connection, returning the real client address and any
 /// leftover bytes after the header (e.g., pipelined handshake data).
@@ -336,10 +341,13 @@ impl Lure {
             let _ = tx.send(listener.local_addr()?);
         }
         let semaphore = Arc::new(Semaphore::new(max_connections));
-        let rate_limiter: Option<RateLimiterController<IpAddr>> = if rate_limit_by_ip == 0 {
+        let rate_limiter: Option<Arc<RateLimiterController<IpAddr>>> = if rate_limit_by_ip == 0 {
             None
         } else {
-            Some(RateLimiterController::new(rate_limit_by_ip, cooldown))
+            Some(Arc::new(RateLimiterController::new(
+                rate_limit_by_ip,
+                cooldown,
+            )))
         };
 
         loop {
@@ -348,49 +356,39 @@ impl Lure {
                     break;
                 }
                 res = listener.accept() => {
-                    let (mut client, addr) = res?;
+                    let (client, addr) = res?;
 
                     self.metrics.record_open();
 
-                    // Read incoming PROXY protocol header if enabled
-                    let (client_addr, leftover) = if proxy_protocol {
-                        match read_proxy_protocol_addr(&mut client).await {
-                            Ok((real_addr, leftover)) => (real_addr, leftover),
-                            Err(e) => {
-                                LureLogger::proxy_protocol_failure(&addr, &e);
-                                drop(client);
-                                continue;
-                            }
-                        }
-                    } else {
-                        (addr, Vec::new())
-                    };
-
-                    // Apply IP-based rate limiting against the real client IP
-                    let ip = client_addr.ip();
-                    if let Some(rate_limiter) = &rate_limiter
+                    if !proxy_protocol
+                        && let Some(rate_limiter) = &rate_limiter
                         && let crate::threat::ratelimit::RateLimitResult::Disallowed { retry_after: _ra } =
-                            rate_limiter.check(&ip)
+                            rate_limiter.check(&addr.ip())
                     {
-                            LureLogger::rate_limited(&ip);
-                            drop(client);
-                            continue;
+                        LureLogger::rate_limited(&addr.ip());
+                        drop(client);
+                        continue;
                     }
 
                     // Try to acquire semaphore (non-blocking)
                     match semaphore.clone().try_acquire_owned() {
                         Ok(permit) => {
-                            if dotenvy::var("NO_NODELAY").is_err()
+                            if tcp_nodelay_enabled()
                                 && let Err(e) = client.set_nodelay(true)
                             {
                                 LureLogger::tcp_nodelay_failed(&e);
                             }
 
                             let lure = self;
+                            let rate_limiter = rate_limiter.clone();
                             let handler = async move {
-                                if let Err(e) = lure.handle_connection(client, client_addr, leftover).await {
-                                    LureLogger::connection_closed(&client_addr, &e);
-                                }
+                                lure.serve_accepted_connection(
+                                    client,
+                                    addr,
+                                    proxy_protocol,
+                                    rate_limiter,
+                                )
+                                .await;
                                 drop(permit);
                             };
                             if backend_kind() == BackendKind::Uring {
@@ -404,7 +402,6 @@ impl Lure {
                             drop(client);
                         }
                     }
-                    yield_now().await;
                 }
             }
         }
@@ -498,38 +495,26 @@ impl Lure {
         // Start server.
         let listener = LureListener::bind(address).await?;
         let semaphore = Arc::new(Semaphore::new(max_connections));
-        let rate_limiter: Option<RateLimiterController<IpAddr>> = if rate_limit_by_ip == 0 {
+        let rate_limiter: Option<Arc<RateLimiterController<IpAddr>>> = if rate_limit_by_ip == 0 {
             None
         } else {
-            Some(RateLimiterController::new(rate_limit_by_ip, cooldown))
+            Some(Arc::new(RateLimiterController::new(
+                rate_limit_by_ip,
+                cooldown,
+            )))
         };
 
         loop {
-            let (mut client, addr) = listener.accept().await?;
+            let (client, addr) = listener.accept().await?;
 
             self.metrics.record_open();
 
-            // Read incoming PROXY protocol header if enabled
-            let (client_addr, leftover) = if proxy_protocol {
-                match read_proxy_protocol_addr(&mut client).await {
-                    Ok((real_addr, leftover)) => (real_addr, leftover),
-                    Err(e) => {
-                        LureLogger::proxy_protocol_failure(&addr, &e);
-                        drop(client);
-                        continue;
-                    }
-                }
-            } else {
-                (addr, Vec::new())
-            };
-
-            // Apply IP-based rate limiting against the real client IP
-            let ip = client_addr.ip();
-            if let Some(rate_limiter) = &rate_limiter
+            if !proxy_protocol
+                && let Some(rate_limiter) = &rate_limiter
                 && let crate::threat::ratelimit::RateLimitResult::Disallowed { retry_after: _ra } =
-                    rate_limiter.check(&ip)
+                    rate_limiter.check(&addr.ip())
             {
-                LureLogger::rate_limited(&ip);
+                LureLogger::rate_limited(&addr.ip());
                 drop(client);
                 continue;
             }
@@ -537,18 +522,17 @@ impl Lure {
             // Try to acquire semaphore (non-blocking)
             match semaphore.clone().try_acquire_owned() {
                 Ok(permit) => {
-                    if dotenvy::var("NO_NODELAY").is_err()
+                    if tcp_nodelay_enabled()
                         && let Err(e) = client.set_nodelay(true)
                     {
                         LureLogger::tcp_nodelay_failed(&e);
                     }
 
                     let lure = self;
+                    let rate_limiter = rate_limiter.clone();
                     let handler = async move {
-                        if let Err(e) = lure.handle_connection(client, client_addr, leftover).await
-                        {
-                            LureLogger::connection_closed(&client_addr, &e);
-                        }
+                        lure.serve_accepted_connection(client, addr, proxy_protocol, rate_limiter)
+                            .await;
                         drop(permit);
                     };
                     if backend_kind() == BackendKind::Uring {
@@ -562,7 +546,53 @@ impl Lure {
                     drop(client);
                 }
             }
-            yield_now().await;
+        }
+    }
+
+    async fn serve_accepted_connection(
+        &self,
+        mut client: crate::sock::LureConnection,
+        peer_addr: SocketAddr,
+        proxy_protocol: bool,
+        rate_limiter: Option<Arc<RateLimiterController<IpAddr>>>,
+    ) {
+        let (client_addr, leftover) = if proxy_protocol {
+            match timeout(
+                PROXY_PROTOCOL_READ_TIMEOUT,
+                read_proxy_protocol_addr(&mut client),
+            )
+            .await
+            {
+                Ok(Ok((real_addr, leftover))) => (real_addr, leftover),
+                Ok(Err(e)) => {
+                    LureLogger::proxy_protocol_failure(&peer_addr, &e);
+                    return;
+                }
+                Err(_) => {
+                    LureLogger::deadline_missed(
+                        "proxy protocol header",
+                        PROXY_PROTOCOL_READ_TIMEOUT,
+                        Some(&peer_addr),
+                        None,
+                    );
+                    return;
+                }
+            }
+        } else {
+            (peer_addr, Vec::new())
+        };
+
+        if proxy_protocol
+            && let Some(rate_limiter) = &rate_limiter
+            && let crate::threat::ratelimit::RateLimitResult::Disallowed { retry_after: _ra } =
+                rate_limiter.check(&client_addr.ip())
+        {
+            LureLogger::rate_limited(&client_addr.ip());
+            return;
+        }
+
+        if let Err(e) = self.handle_connection(client, client_addr, leftover).await {
+            LureLogger::connection_closed(&client_addr, &e);
         }
     }
 
@@ -588,7 +618,7 @@ impl Lure {
         let start = Instant::now();
         const HANDSHAKE_INTENT: ClientIntent = ClientIntent {
             tag: IntentTag::Handshake,
-            duration: Duration::from_secs(5),
+            duration: Duration::from_secs(15),
         };
         let ingress = self
             .threat
@@ -654,7 +684,7 @@ impl Lure {
         self.metrics.record_duration(elapsed_ms, state_attr);
 
         let resolved = if let Ok(resolved) = timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(5),
             self.router.resolve(&hs.get_stripped_hostname()),
         )
         .await
@@ -663,7 +693,7 @@ impl Lure {
         } else {
             LureLogger::deadline_missed(
                 "router.resolve",
-                Duration::from_secs(1),
+                Duration::from_secs(5),
                 Some(&client_addr),
                 Some(&hs.server_address),
             );
@@ -692,7 +722,7 @@ impl Lure {
     ) -> anyhow::Result<()> {
         const INTENT: ClientIntent = ClientIntent {
             tag: IntentTag::Query,
-            duration: Duration::from_secs(1),
+            duration: Duration::from_secs(5),
         };
         let config = self.config_snapshot().await;
         let req = match self
@@ -853,7 +883,7 @@ impl Lure {
                     if err.downcast_ref::<Elapsed>().is_some() {
                         LureLogger::deadline_missed(
                             "backend connect",
-                            Duration::from_secs(3),
+                            Duration::from_secs(10),
                             Some(&client_addr),
                             Some(&backend_label),
                         );
@@ -878,7 +908,7 @@ impl Lure {
                     if err.downcast_ref::<Elapsed>().is_some() {
                         LureLogger::deadline_missed(
                             "backend handshake",
-                            Duration::from_secs(1),
+                            Duration::from_secs(5),
                             Some(&client_addr),
                             Some(&backend_label),
                         );
@@ -987,7 +1017,7 @@ impl Lure {
     ) -> anyhow::Result<()> {
         const INTENT: ClientIntent = ClientIntent {
             tag: IntentTag::Handshake,
-            duration: Duration::from_secs(5),
+            duration: Duration::from_secs(15),
         };
 
         let (login, login_raw) = {
@@ -1187,7 +1217,7 @@ impl Lure {
             )
             .await?;
 
-        match timeout(Duration::from_secs(10), receiver).await {
+        match timeout(Duration::from_secs(15), receiver).await {
             Ok(Ok(response)) => Ok(Some(response.json)),
             Ok(Err(_)) => anyhow::bail!("tunnel agent dropped query session"),
             Err(_) => anyhow::bail!("tunnel agent query timeout"),
@@ -1246,7 +1276,7 @@ impl Lure {
             )
             .await?;
 
-        let mut accepted = match timeout(Duration::from_secs(10), receiver).await {
+        let mut accepted = match timeout(Duration::from_secs(15), receiver).await {
             Ok(Ok(accepted)) => accepted,
             Ok(Err(_)) => {
                 self.tunnels
@@ -1627,7 +1657,7 @@ impl Lure {
         profile: Arc<Profile>,
     ) -> Option<(SessionHandle, Arc<Route>)> {
         let session_result = timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(5),
             self.router
                 .create_session_with_resolved(resolved, address, hostname, profile),
         )
@@ -1649,7 +1679,7 @@ impl Lure {
             Err(_) => {
                 LureLogger::deadline_missed(
                     "router.create_session",
-                    Duration::from_secs(1),
+                    Duration::from_secs(5),
                     Some(&address),
                     Some(hostname),
                 );

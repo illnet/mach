@@ -5,7 +5,7 @@ use governor::{
     clock::{Clock, DefaultClock},
     state::keyed::DashMapStateStore,
 };
-use log::warn;
+use log::debug;
 
 #[derive(Debug)]
 /// Outcome of a rate-limit check.
@@ -40,7 +40,7 @@ where
             Err(negative) => {
                 let calculated_retry = negative.wait_time_from(DefaultClock::default().now());
                 let retry_after = calculated_retry.max(self.retry_time);
-                warn!("Rate limit exceeded for key: {key:?}");
+                debug!("Rate limit exceeded for key: {key:?}");
                 RateLimitResult::Disallowed { retry_after }
             }
         }

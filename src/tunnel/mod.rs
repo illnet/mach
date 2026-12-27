@@ -21,7 +21,7 @@ use crate::{
 mod registry;
 
 /// Timeout duration for waiting for ForwardAck from master
-const ACK_TIMEOUT: Duration = Duration::from_secs(10);
+const ACK_TIMEOUT: Duration = Duration::from_secs(15);
 /// Agent is considered stale if no health beacon arrives within this window.
 const AGENT_BEACON_STALE_TIMEOUT: Duration = Duration::from_secs(45);
 
@@ -250,7 +250,7 @@ struct AgentRecord {
     /// Instant of the latest health beacon; expected to be >= `connected_at`.
     last_beacon_at: Instant,
     /// Number of forward offers sent through `tx` for this registration lifetime.
-    offers_sent: u64,
+    offers_sent: std::sync::atomic::AtomicU64,
 }
 
 struct PendingSession {

@@ -109,7 +109,8 @@ pub(crate) async fn pump_proxy_progress(
     progress: Arc<ProxyProgress>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
-    let mut interval = tokio::time::interval(Duration::from_millis(100));
+    let mut interval = tokio::time::interval(Duration::from_millis(500));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let (volume_record, packet_record) = transport_counters();
     let s2ct = KeyValue::new("intent", "s2c");
     let c2st = KeyValue::new("intent", "c2s");
@@ -165,7 +166,8 @@ pub(crate) async fn drive_transport_metrics<F>(
 ) where
     F: FnMut() -> bool,
 {
-    let mut interval = tokio::time::interval(Duration::from_millis(100));
+    let mut interval = tokio::time::interval(Duration::from_millis(500));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let (volume_record, packet_record) = transport_counters();
 
     let s2ct = KeyValue::new("intent", "s2c");
